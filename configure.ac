@@ -38,6 +38,14 @@ else
     AC_MSG_ERROR(Gpredict requires libcurl-dev 7.19 or later)
 fi
 
+# XML OMM support
+if $PKG_CONFIG --atleast-version=2.9 libxml-2.0; then
+    CFLAGS="$CFLAGS `$PKG_CONFIG --cflags libxml-2.0`"
+    LIBS="$LIBS `$PKG_CONFIG --libs libxml-2.0`"
+else
+    AC_MSG_ERROR(Gpredict requires libxml2-dev 2.9 or later)
+fi
+
 # check for glib 2.40 or later
 if $PKG_CONFIG --atleast-version=2.40 glib-2.0; then
     CFLAGS="$CFLAGS"

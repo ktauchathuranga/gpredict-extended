@@ -23,7 +23,7 @@ AM_CPPFLAGS = \
 
 bin_PROGRAMS = gpredict
 
-gpredict_SOURCES = \
+gpredict_common_SOURCES = \
 	nxjson/nxjson.c nxjson/nxjson.h \
     sgpsdp/sgp4sdp4.c \
     sgpsdp/sgp4sdp4.h \
@@ -63,13 +63,16 @@ gpredict_SOURCES = \
     gui.c gui.h \
     loc-tree.c loc-tree.h \
     locator.c locator.h \
-    main.c \
     map-selector.c map-selector.h \
     map-tools.c map-tools.h \
     menubar.c menubar.h \
     mod-cfg.c mod-cfg.h \
     mod-cfg-get-param.c mod-cfg-get-param.h \
+    orbital-source.c orbital-source.h \
+    orbital-source-scheduler.c orbital-source-scheduler.h \
     mod-mgr.c mod-mgr.h \
+    omm-import.c omm-import.h \
+    omm-elements.c omm-elements.h \
     orbit-tools.c orbit-tools.h \
     pass-popup-menu.c pass-popup-menu.h \
     pass-to-txt.c pass-to-txt.h \
@@ -118,8 +121,34 @@ gpredict_SOURCES = \
     tle-update.c tle-update.h \
     strnatcmp.c strnatcmp.h
 
+gpredict_SOURCES = $(gpredict_common_SOURCES) main.c
+
 ##gpredict_LDADD = ./sgpsdp/libsgp4sdp4.a @PACKAGE_LIBS@
 gpredict_LDADD = @PACKAGE_LIBS@
+
+check_PROGRAMS = test-omm-elements test-orbital-source-gtk
+TESTS = test-omm-elements test-orbital-source-gtk
+
+test_omm_elements_SOURCES = omm-elements.c omm-elements.h \
+    omm-import.c omm-import.h test-omm-elements.c compat.c compat.h \
+    orbital-source.c orbital-source.h \
+    orbital-source-scheduler.c orbital-source-scheduler.h \
+    nxjson/nxjson.c nxjson/nxjson.h \
+    sgpsdp/sgp4sdp4.c sgpsdp/sgp_in.c sgpsdp/sgp_math.c \
+    sgpsdp/sgp_obs.c sgpsdp/sgp_time.c sgpsdp/solar.c
+test_omm_elements_CPPFLAGS = $(AM_CPPFLAGS) \
+    -DGPREDICT_TESTING \
+    -DORBITAL_SOURCE_CONNECT_TIMEOUT_SECONDS=1L \
+    -DORBITAL_SOURCE_TIMEOUT_SECONDS=5L \
+    -DORBITAL_SOURCE_RESPONSE_TIMEOUT_SECONDS=1L
+test_omm_elements_LDADD = @PACKAGE_LIBS@
+
+test_orbital_source_gtk_SOURCES = $(gpredict_common_SOURCES) \
+    test-orbital-source-gtk.c
+test_orbital_source_gtk_CPPFLAGS = $(AM_CPPFLAGS) -DGPREDICT_GTK_TESTING
+test_orbital_source_gtk_CFLAGS = $(AM_CFLAGS) -ffunction-sections -fdata-sections
+test_orbital_source_gtk_LDFLAGS = -Wl,--gc-sections
+test_orbital_source_gtk_LDADD = @PACKAGE_LIBS@
 
 if MINGW
 ## GUI subsystem: double-clicking gpredict.exe must not open a console

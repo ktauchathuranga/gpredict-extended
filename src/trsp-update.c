@@ -322,7 +322,8 @@ void trsp_update_files(gchar * input_file)
                         //sat_log_log(SAT_LOG_LEVEL_DEBUG, _(" norad_cat_id : %Ld"),m_trsp.catnum, __func__);
                         char            m_catnum[20];
 
-                        sprintf(m_catnum, "%d", m_trsp.catnum);
+                        g_snprintf(m_catnum, sizeof(m_catnum), "%u",
+                                   m_trsp.catnum);
                         trspfile = g_strconcat(trspfolder, G_DIR_SEPARATOR_S,
                                                m_catnum, ".trsp", NULL);
                         //sat_log_log(SAT_LOG_LEVEL_DEBUG, _("%s: Writing to file : %s "), __func__, trspfile);

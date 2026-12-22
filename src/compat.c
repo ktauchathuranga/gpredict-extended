@@ -373,7 +373,7 @@ gchar *sat_file_name_from_catnum(guint catnum)
     gchar *buff;
     gchar *dir;
 
-    buff = g_strdup_printf("%d.sat", catnum);
+    buff = g_strdup_printf("%u.sat", catnum);
     dir = get_satdata_dir();
 
     filename = g_strconcat(dir, G_DIR_SEPARATOR_S, buff, NULL);
@@ -385,7 +385,7 @@ gchar *sat_file_name_from_catnum(guint catnum)
 }
 
 /* Build satellite file path from catnum (string) */
-gchar *sat_file_name_from_catnum_s(gchar *catnum)
+gchar *sat_file_name_from_catnum_s(const gchar *catnum)
 {
     gchar *filename;
     gchar *buff;

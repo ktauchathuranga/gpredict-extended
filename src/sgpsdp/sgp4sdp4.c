@@ -528,7 +528,14 @@ void Deep (int ientry, sat_t *sat)
 
     switch (ientry) {
     case dpinit : /* Entrance for deep space initialization */
-        sat->dps.thgr = ThetaG (sat->tle.epoch, &sat->deep_arg);
+        if (sat->tle.has_julian_epoch)
+        {
+            sat->deep_arg.ds50 = sat->tle.epoch_julian - 2433281.5;
+            sat->dps.thgr =
+                FMod2p(6.3003880987 * sat->deep_arg.ds50 + 1.72944494);
+        }
+        else
+            sat->dps.thgr = ThetaG (sat->tle.epoch, &sat->deep_arg);
         eq = sat->tle.eo;
         sat->dps.xnq = sat->deep_arg.xnodp;
         aqnv = 1.0 / sat->deep_arg.aodp;

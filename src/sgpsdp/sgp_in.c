@@ -212,6 +212,8 @@ void Convert_Satellite_Data(char *tle_set, tle_t * tle)
     buff[14] = '\0';
     //        tle->epoch = atof (buff);
     tle->epoch = g_ascii_strtod(buff, NULL);
+    tle->has_julian_epoch = 0;
+    tle->epoch_julian = 0.0;
 
     /* Now, convert the epoch time into year, day
        and fraction of day, according to:
@@ -317,6 +319,8 @@ int Get_Next_Tle_Set(char line[3][80], tle_t * tle)
 
     /* set status to unknown by sefault */
     tle->status = OP_STAT_UNKNOWN;
+    tle->has_julian_epoch = 0;
+    tle->epoch_julian = 0.0;
 
     /* Read the satellite's name */
     for (idx = 0; idx < 25; idx++)

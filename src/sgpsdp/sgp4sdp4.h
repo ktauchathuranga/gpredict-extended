@@ -46,6 +46,8 @@ typedef enum {
  */
 typedef struct {
     double          epoch;      /*!< Epoch Time in NORAD TLE format YYDDD.FFFFFFFF */
+    double          epoch_julian; /*!< Absolute epoch for non-TLE element formats */
+    int             has_julian_epoch;
     unsigned int    epoch_year; /*!< Epoch: year */
     unsigned int    epoch_day;  /*!< Epoch: day of year */
     double          epoch_fod;  /*!< Epoch: Fraction of day. */

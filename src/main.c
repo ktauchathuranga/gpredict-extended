@@ -27,6 +27,8 @@
 #include <stdlib.h>
 #ifdef _WIN32
 #include <winsock2.h>
+#else
+#include <glib-unix.h>
 #endif
 
 #include "compat.h"
@@ -37,6 +39,7 @@
 #include "mod-mgr.h"
 #include "sat-cfg.h"
 #include "sat-log.h"
+#include "orbital-source-scheduler.h"
 
 
 /* Main application widget. */
@@ -72,15 +75,20 @@ static gboolean tle_upd_running = FALSE;
 
 /* flag indicating whether user has been notified of TLE update */
 static gboolean tle_upd_note_sent = FALSE;
+static gboolean app_shutting_down = FALSE;
 
 
 /* private function prototypes */
 static void     gpredict_app_create(void);
 static gint     gpredict_app_delete(GtkWidget *, GdkEvent *, gpointer);
 static void     gpredict_app_destroy(GtkWidget *, gpointer);
+static void     gpredict_shutdown_complete(gpointer);
 static gboolean gpredict_app_config(GtkWidget *, GdkEventConfigure *,
                                     gpointer);
+static gboolean gpredict_signal_cb(gpointer user_data);
+#ifdef _WIN32
 static void     gpredict_sig_handler(int sig);
+#endif
 static gboolean tle_mon_task(gpointer data);
 static void     tle_mon_stop(void);
 static gpointer update_tle_thread(gpointer data);
@@ -161,6 +169,8 @@ int main(int argc, char *argv[])
 
     /* launch TLE monitoring task; 10 min interval */
     tle_mon_id = g_timeout_add(600000, tle_mon_task, NULL);
+    orbital_source_scheduler_set_refresh_callback(mod_mgr_reload_sats);
+    orbital_source_scheduler_start();
 
 #ifdef _WIN32
     // Initializing Windozze Sockets
@@ -168,6 +178,7 @@ int main(int argc, char *argv[])
 #endif
 
     gtk_main();
+    orbital_source_scheduler_stop();
 
     g_option_context_free(context);
 
@@ -275,9 +286,13 @@ static void gpredict_app_create()
     g_signal_connect(G_OBJECT(app), "destroy",
                      G_CALLBACK(gpredict_app_destroy), NULL);
 
+#ifdef _WIN32
     signal(SIGTERM, gpredict_sig_handler);
     signal(SIGINT, gpredict_sig_handler);
-    signal(SIGABRT, gpredict_sig_handler);
+#else
+    g_unix_signal_add(SIGTERM, gpredict_signal_cb, NULL);
+    g_unix_signal_add(SIGINT, gpredict_signal_cb, NULL);
+#endif
 }
 
 /**
@@ -290,11 +305,24 @@ static void gpredict_app_create()
  * signals is received, the function sends an error message to logger and tries
  * to make a clean exit.
  */
-static void gpredict_sig_handler(int sig)
+static gboolean
+gpredict_signal_cb(gpointer user_data)
 {
-    g_print("Received signal: %d\n", sig);
-    gtk_widget_destroy(app);
+    (void)user_data;
+    if (app != NULL)
+        gtk_widget_destroy(app);
+    return G_SOURCE_REMOVE;
 }
+
+#ifdef _WIN32
+static void
+gpredict_sig_handler(int sig)
+{
+    (void)sig;
+    if (app != NULL)
+        g_idle_add(gpredict_signal_cb, NULL);
+}
+#endif
 
 /**
  * Handle delete events.
@@ -334,11 +362,16 @@ static void gpredict_app_destroy(GtkWidget * widget, gpointer data)
     (void)widget;
     (void)data;
 
+    if (app_shutting_down)
+        return;
+    app_shutting_down = TRUE;
+
     /* stop TLE monitoring task */
     tle_mon_stop();
 
     /* GUI timers are stopped automatically */
     mod_mgr_save_state();
+    app = NULL;
 
     /* not good, have to use configure event instead (see API doc) */
     /*     gtk_window_get_size (GTK_WINDOW (app), &w, &h);
@@ -346,6 +379,13 @@ static void gpredict_app_destroy(GtkWidget * widget, gpointer data)
        sat_cfg_set_int (SAT_CFG_INT_WINDOW_HEIGHT, h);
      */
 
+    orbital_source_scheduler_shutdown(gpredict_shutdown_complete, NULL);
+}
+
+static void
+gpredict_shutdown_complete(gpointer user_data)
+{
+    (void)user_data;
     gtk_main_quit();
 }
 

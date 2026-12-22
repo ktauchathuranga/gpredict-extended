@@ -82,7 +82,7 @@ GSList *read_transponders(guint catnum)
 
 #define INFO_MSG N_("%s: Could not read %s from %s:'%s'. Using default.")
 
-    name = g_strdup_printf("%d.trsp", catnum);
+    name = g_strdup_printf("%u.trsp", catnum);
     fname = trsp_file_name(name);
 
     cfg = g_key_file_new();
@@ -219,7 +219,7 @@ void write_transponders(guint catnum, GSList * trsp_list)
     gchar          *trsp_file;
     gint            i, n, trsp_written;
 
-    file_name = g_strdup_printf("%d.trsp", catnum);
+    file_name = g_strdup_printf("%u.trsp", catnum);
     trsp_file = trsp_file_name(file_name);
     trsp_data = g_key_file_new();
     trsp_written = 0;

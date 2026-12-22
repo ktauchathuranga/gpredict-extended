@@ -37,6 +37,7 @@
 #include "orbit-tools.h"
 #include "time-tools.h"
 #include "compat.h"
+#include "omm-elements.h"
 
 
 /**
@@ -53,15 +54,15 @@ gint gtk_sat_data_read_sat(gint catnum, sat_t * sat)
     guint           errorcode = 0;
     GError         *error = NULL;
     GKeyFile       *data;
-    gchar          *filename = NULL, *path = NULL;
-    gchar          *tlestr1, *tlestr2, *rawtle;
+    gchar          *path = NULL;
+    gchar          *tlestr1 = NULL, *tlestr2 = NULL, *rawtle = NULL;
+    gboolean        valid_elements = FALSE;
 
 
     /* ensure that sat != NULL */
     g_return_val_if_fail(sat != NULL, 1);
 
     /* .sat file names */
-    filename = g_strdup_printf("%d.sat", catnum);
     path = sat_file_name_from_catnum(catnum);
 
     /* open .sat file */
@@ -103,36 +104,88 @@ gint gtk_sat_data_read_sat(gint catnum, sat_t * sat)
 
         sat->website = g_key_file_get_string(data, "Satellite", "WEBSITE", NULL);       /* website may be NULL */
 
-        /* get TLE data */
-        tlestr1 = g_key_file_get_string(data, "Satellite", "TLE1", NULL);
-        if (error != NULL)
+        if (g_key_file_has_group(data, "OrbitalElements"))
         {
-            sat_log_log(SAT_LOG_LEVEL_ERROR,
-                        _("%s: Error reading TLE line 1 from %s (%s)"),
-                        __func__, path, error->message);
-            g_clear_error(&error);
-        }
-        tlestr2 = g_key_file_get_string(data, "Satellite", "TLE2", NULL);
-        if (error != NULL)
-        {
-            sat_log_log(SAT_LOG_LEVEL_ERROR,
-                        _("%s: Error reading TLE line 2 from %s (%s)"),
-                        __func__, path, error->message);
-            g_clear_error(&error);
-        }
+            OmmElements *elements = NULL;
 
-        rawtle = g_strconcat(tlestr1, tlestr2, NULL);
+            if (!omm_elements_from_key_file(data, "OrbitalElements",
+                                            &elements, &error))
+            {
+                sat_log_log(SAT_LOG_LEVEL_ERROR,
+                            _("%s: Invalid OMM data in %s (%s)"),
+                            __func__, path,
+                            error != NULL ? error->message : "unknown error");
+                g_clear_error(&error);
+                errorcode = 2;
+            }
+            else if (elements->norad_cat_id != (guint32) catnum)
+            {
+                sat_log_log(SAT_LOG_LEVEL_ERROR,
+                            _("%s: OMM catalogue ID in %s does not match %d"),
+                            __func__, path, catnum);
+                errorcode = 2;
+            }
+            else if (!omm_elements_to_tle(elements, &sat->tle, &error))
+            {
+                sat_log_log(SAT_LOG_LEVEL_ERROR,
+                            _("%s: Cannot prepare OMM data in %s (%s)"),
+                            __func__, path,
+                            error != NULL ? error->message : "unknown error");
+                g_clear_error(&error);
+                errorcode = 2;
+            }
+            else
+                valid_elements = TRUE;
 
-        if (!Good_Elements(rawtle))
-        {
-            sat_log_log(SAT_LOG_LEVEL_ERROR,
-                        _("%s: TLE data for %d appears to be bad"),
-                        __func__, catnum);
-            errorcode = 2;
+            omm_elements_free(elements);
         }
         else
         {
-            Convert_Satellite_Data(rawtle, &sat->tle);
+            tlestr1 = g_key_file_get_string(data, "Satellite", "TLE1", &error);
+            if (tlestr1 == NULL)
+            {
+                sat_log_log(SAT_LOG_LEVEL_ERROR,
+                            _("%s: Error reading TLE line 1 from %s (%s)"),
+                            __func__, path,
+                            error != NULL ? error->message : "missing key");
+                g_clear_error(&error);
+                errorcode = 2;
+            }
+            tlestr2 = g_key_file_get_string(data, "Satellite", "TLE2", &error);
+            if (tlestr2 == NULL)
+            {
+                sat_log_log(SAT_LOG_LEVEL_ERROR,
+                            _("%s: Error reading TLE line 2 from %s (%s)"),
+                            __func__, path,
+                            error != NULL ? error->message : "missing key");
+                g_clear_error(&error);
+                errorcode = 2;
+            }
+
+            if (tlestr1 != NULL && tlestr2 != NULL)
+            {
+                rawtle = g_strconcat(tlestr1, tlestr2, NULL);
+                if (!Good_Elements(rawtle))
+                {
+                    sat_log_log(SAT_LOG_LEVEL_ERROR,
+                                _("%s: TLE data for %d appears to be bad"),
+                                __func__, catnum);
+                    errorcode = 2;
+                }
+                else
+                {
+                    Convert_Satellite_Data(rawtle, &sat->tle);
+                    if (sat->tle.catnr != catnum)
+                    {
+                        sat_log_log(SAT_LOG_LEVEL_ERROR,
+                                    _("%s: TLE catalogue ID does not match %d"),
+                                    __func__, catnum);
+                        errorcode = 2;
+                    }
+                    else
+                        valid_elements = TRUE;
+                }
+            }
         }
         if (g_key_file_has_key(data, "Satellite", "STATUS", NULL))
             sat->tle.status =
@@ -142,6 +195,8 @@ gint gtk_sat_data_read_sat(gint catnum, sat_t * sat)
         g_free(tlestr2);
         g_free(rawtle);
 
+        if (valid_elements)
+        {
         /* VERY, VERY important! If not done, some sats
            will not get initialised, the first time SGP4/SDP4
            is called. Consequently, the resulting data will
@@ -174,9 +229,9 @@ gint gtk_sat_data_read_sat(gint catnum, sat_t * sat)
 
         /* calculate satellite data at epoch */
         gtk_sat_data_init_sat(sat, NULL);
+        }
     }
 
-    g_free(filename);
     g_free(path);
     g_key_file_free(data);
 
@@ -201,7 +256,8 @@ void gtk_sat_data_init_sat(sat_t * sat, qth_t * qth)
 
     g_return_if_fail(sat != NULL);
 
-    jul_utc = Julian_Date_of_Epoch(sat->tle.epoch);     // => tsince = 0.0
+    jul_utc = sat->tle.has_julian_epoch ?
+        sat->tle.epoch_julian : Julian_Date_of_Epoch(sat->tle.epoch);
     sat->jul_epoch = jul_utc;
 
     /* initialise observer location */
@@ -281,6 +337,8 @@ void gtk_sat_data_copy_sat(const sat_t * source, sat_t * dest, qth_t * qth)
     g_return_if_fail((source != NULL) && (dest != NULL));
 
     dest->tle.epoch = source->tle.epoch;
+    dest->tle.epoch_julian = source->tle.epoch_julian;
+    dest->tle.has_julian_epoch = source->tle.has_julian_epoch;
     dest->tle.epoch_year = source->tle.epoch_year;
     dest->tle.epoch_day = source->tle.epoch_day;
     dest->tle.epoch_fod = source->tle.epoch_fod;
