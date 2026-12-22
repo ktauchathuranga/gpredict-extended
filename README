@@ -1,3 +1,27 @@
+About this fork
+
+This project is a modified version of
+https://github.com/csete/gpredict
+originally developed by Alexandru Csete (OZ9AEC)
+and its contributors.
+
+This fork extends Gpredict with:
+
+- CCSDS OMM support (JSON, XML, KVN and CSV).
+- Multiple online orbital data providers.
+- Unified TLE and OMM database updates.
+- Automatic orbital data scheduling.
+- Improved orbital record merging and validation.
+- GTK-based orbital data source management.
+
+Original Gpredict copyright notices and licensing
+terms are preserved.
+
+This project is distributed under the applicable
+GNU General Public License terms.
+
+--------------------------------------------------------------------------------------
+
 Gpredict is a real time satellite tracking and orbit prediction program
 for the Linux desktop. It uses the SGP4/SDP4 propagation algorithms together
 with NORAD two-line element sets (TLE).
