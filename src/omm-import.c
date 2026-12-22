@@ -277,6 +277,9 @@ store_elements(const OmmElements *elements, const gchar *directory,
             goto done;
         }
         g_free(data);
+#ifdef GPREDICT_TESTING
+        omm_import_test_notify(OMM_IMPORT_TEST_AFTER_PERSIST);
+#endif
     }
 
     result = exists ? STORE_UPDATED : STORE_ADDED;

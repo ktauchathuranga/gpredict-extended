@@ -26,6 +26,7 @@
 #define TLE_UPDATE_H 1
 
 #include <gtk/gtk.h>
+#include <gio/gio.h>
 #include "sgpsdp/sgp4sdp4.h"
 
 
@@ -83,6 +84,12 @@ void            tle_update_from_network(gboolean silent,
                                         GtkWidget * progress,
                                         GtkWidget * label1,
                                         GtkWidget * label2);
+void            tle_update_from_network_cancellable(
+                                        gboolean silent,
+                                        GtkWidget * progress,
+                                        GtkWidget * label1,
+                                        GtkWidget * label2,
+                                        GCancellable *cancellable);
 
 const gchar    *tle_update_freq_to_str(tle_auto_upd_freq_t freq);
 

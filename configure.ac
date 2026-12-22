@@ -93,6 +93,11 @@ esac
 AM_CONDITIONAL([MINGW], [test "$gp_cv_windows" = yes])
 AM_CONDITIONAL([W32RES],
                [test "$gp_cv_windows" = yes && test "x$WINDRES" != "x:"])
+case "$host_os" in
+    linux*) gp_cv_linux=yes ;;
+    *) gp_cv_linux=no ;;
+esac
+AM_CONDITIONAL([LINUX], [test "$gp_cv_linux" = yes])
 
 dnl numeric pieces of $VERSION for the VERSIONINFO resource (cut/tr to
 dnl keep autoconf's m4 from eating bracketed sed regexes; tag-less

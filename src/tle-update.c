@@ -457,6 +457,19 @@ static guint add_new_sats(GHashTable * data)
     return num;
 }
 
+static int
+tle_download_progress_cb(void *userdata, curl_off_t dltotal, curl_off_t dlnow,
+                         curl_off_t ultotal, curl_off_t ulnow)
+{
+    GCancellable *cancellable = userdata;
+
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    return cancellable != NULL && g_cancellable_is_cancelled(cancellable);
+}
+
 /**
  * Update TLE files from network.
  *
@@ -465,9 +478,11 @@ static guint add_new_sats(GHashTable * data)
  * @param label1 GtkLabel for activity string.
  * @param label2 GtkLabel for statistics string.
  */
-void tle_update_from_network(gboolean silent,
-                             GtkWidget * progress,
-                             GtkWidget * label1, GtkWidget * label2)
+void tle_update_from_network_cancellable(gboolean silent,
+                                         GtkWidget * progress,
+                                         GtkWidget * label1,
+                                         GtkWidget * label2,
+                                         GCancellable *cancellable)
 {
     static GMutex   tle_in_progress;
 
@@ -544,6 +559,12 @@ void tle_update_from_network(gboolean silent,
 
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "gpredict/curl");
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+                         tle_download_progress_cb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancellable);
 
         /* Trust anchors for HTTPS fetches: the Windows system store
          * when the linked libcurl is >= 8.10 (OpenSSL backend), plus
@@ -560,6 +581,10 @@ void tle_update_from_network(gboolean silent,
         /* get files */
         for (i = 0; i < numfiles; i++)
         {
+            if (cancellable != NULL &&
+                g_cancellable_is_cancelled(cancellable))
+                break;
+
             /* set URL */
             curfile = g_strdup(files[i]);
 #ifndef HAVE_WIN32_FETCH
@@ -674,7 +699,9 @@ void tle_update_from_network(gboolean silent,
 #endif
 
         /* continue update if we have fetched at least one file */
-        if (success > 0)
+        if (success > 0 &&
+            (cancellable == NULL ||
+             !g_cancellable_is_cancelled(cancellable)))
         {
             sat_log_log(SAT_LOG_LEVEL_INFO,
                         _("%s: Fetched %d files from network; updating..."),
@@ -732,6 +759,14 @@ void tle_update_from_network(gboolean silent,
 
     g_free(cache);
     g_mutex_unlock(&tle_in_progress);
+}
+
+void
+tle_update_from_network(gboolean silent, GtkWidget *progress,
+                        GtkWidget *label1, GtkWidget *label2)
+{
+    tle_update_from_network_cancellable(silent, progress, label1, label2,
+                                        NULL);
 }
 
 #ifndef HAVE_WIN32_FETCH

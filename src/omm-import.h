@@ -49,7 +49,8 @@ gboolean omm_import_orbital_data_cancellable(const gchar *contents,
 typedef enum
 {
     OMM_IMPORT_TEST_BEFORE_PARSE,
-    OMM_IMPORT_TEST_BEFORE_PERSIST
+    OMM_IMPORT_TEST_BEFORE_PERSIST,
+    OMM_IMPORT_TEST_AFTER_PERSIST
 } OmmImportTestPhase;
 typedef void (*OmmImportTestHook)(OmmImportTestPhase phase, gpointer data);
 void omm_import_set_test_hook(OmmImportTestHook hook, gpointer user_data);

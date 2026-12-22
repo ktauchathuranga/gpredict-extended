@@ -314,6 +314,7 @@ typedef struct
     gchar *content_type;
     gchar *etag;
     gchar *last_modified;
+    gchar *location;
     gboolean tcp_connected;
     gboolean tls_started;
     gboolean dns_resolution_timed_out;
@@ -368,6 +369,11 @@ download_header_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
             g_free(context->content_type);
             context->content_type = g_strdup(colon + 1);
         }
+        else if (g_ascii_strcasecmp(line, "Location") == 0)
+        {
+            g_free(context->location);
+            context->location = g_strdup(colon + 1);
+        }
     }
     g_free(line);
     return length;
@@ -400,22 +406,456 @@ download_debug_cb(CURL *curl, curl_infotype type, char *data, size_t size,
     return 0;
 }
 
-static gboolean
-url_is_https(const gchar *url)
+typedef struct
 {
-    return url != NULL && g_ascii_strncasecmp(url, "https://", 8) == 0;
+    gatomicrefcount refs;
+    GMutex mutex;
+    GCond completed_cond;
+    GResolver *resolver;
+    gchar *host;
+    GList *addresses;
+    GError *error;
+    gboolean done;
+    gboolean cancelled;
+} ResolverLookup;
+
+static ResolverLookup *
+resolver_lookup_ref(ResolverLookup *lookup)
+{
+    g_atomic_ref_count_inc(&lookup->refs);
+    return lookup;
+}
+
+static void
+resolver_lookup_unref(gpointer user_data)
+{
+    ResolverLookup *lookup = user_data;
+
+    if (!g_atomic_ref_count_dec(&lookup->refs))
+        return;
+    if (lookup->addresses != NULL)
+        g_resolver_free_addresses(lookup->addresses);
+    g_clear_error(&lookup->error);
+    g_clear_object(&lookup->resolver);
+    g_free(lookup->host);
+    g_cond_clear(&lookup->completed_cond);
+    g_mutex_clear(&lookup->mutex);
+    g_free(lookup);
+}
+
+static gpointer
+resolver_lookup_worker(gpointer user_data)
+{
+    ResolverLookup *lookup = user_data;
+    GError *error = NULL;
+    GList *addresses = NULL;
+    gboolean should_resolve;
+
+    g_mutex_lock(&lookup->mutex);
+    should_resolve = !lookup->done;
+    g_mutex_unlock(&lookup->mutex);
+    if (should_resolve)
+        addresses = g_resolver_lookup_by_name(lookup->resolver, lookup->host,
+                                              NULL, &error);
+
+    g_mutex_lock(&lookup->mutex);
+    if (!lookup->done)
+    {
+        lookup->addresses = addresses;
+        lookup->error = error;
+        addresses = NULL;
+        error = NULL;
+        lookup->done = TRUE;
+        g_cond_broadcast(&lookup->completed_cond);
+    }
+    g_mutex_unlock(&lookup->mutex);
+    if (addresses != NULL)
+        g_resolver_free_addresses(addresses);
+    g_clear_error(&error);
+    resolver_lookup_unref(lookup);
+    return NULL;
+}
+
+static void
+resolver_parent_cancelled(GCancellable *cancellable, gpointer user_data)
+{
+    ResolverLookup *lookup = user_data;
+
+    (void)cancellable;
+    g_mutex_lock(&lookup->mutex);
+    if (!lookup->done)
+    {
+        lookup->cancelled = TRUE;
+        lookup->done = TRUE;
+        g_cond_broadcast(&lookup->completed_cond);
+    }
+    g_mutex_unlock(&lookup->mutex);
 }
 
 static gboolean
-url_has_ip_host(const gchar *url)
+resolve_hostname_bounded(const gchar *host, guint attempt,
+                         guint timeout_ms, GCancellable *cancellable,
+                         GList **addresses, gboolean *timed_out,
+                         GError **error)
+{
+    ResolverLookup *lookup = g_new0(ResolverLookup, 1);
+    GThread *thread;
+    gulong cancel_id = 0;
+    gint64 deadline;
+    gboolean success;
+
+    *addresses = NULL;
+    *timed_out = FALSE;
+    (void)attempt;
+    g_atomic_ref_count_init(&lookup->refs);
+    g_mutex_init(&lookup->mutex);
+    g_cond_init(&lookup->completed_cond);
+    lookup->resolver = g_resolver_get_default();
+    lookup->host = g_strdup(host);
+
+#ifdef GPREDICT_TESTING
+    if (resolver_test_hook != NULL &&
+        resolver_test_hook(host, attempt, resolver_test_hook_data))
+    {
+        *timed_out = TRUE;
+        resolver_lookup_unref(lookup);
+        return FALSE;
+    }
+#endif
+
+    if (cancellable != NULL)
+        cancel_id = g_cancellable_connect(
+            cancellable, G_CALLBACK(resolver_parent_cancelled),
+            lookup, NULL);
+    if (cancellable == NULL || !g_cancellable_is_cancelled(cancellable))
+    {
+        thread = g_thread_try_new("orbital-dns-resolver",
+                                  resolver_lookup_worker,
+                                  resolver_lookup_ref(lookup), error);
+        if (thread == NULL)
+        {
+            resolver_lookup_unref(lookup);
+            if (cancel_id != 0)
+                g_cancellable_disconnect(cancellable, cancel_id);
+            resolver_lookup_unref(lookup);
+            return FALSE;
+        }
+        g_thread_unref(thread);
+        deadline = g_get_monotonic_time() + (gint64) timeout_ms * 1000;
+        g_mutex_lock(&lookup->mutex);
+        while (!lookup->done &&
+               g_cond_wait_until(&lookup->completed_cond, &lookup->mutex,
+                                 deadline))
+            ;
+        if (!lookup->done)
+        {
+            lookup->done = TRUE;
+            *timed_out = TRUE;
+        }
+        g_mutex_unlock(&lookup->mutex);
+    }
+    else
+    {
+        g_mutex_lock(&lookup->mutex);
+        lookup->cancelled = TRUE;
+        lookup->done = TRUE;
+        g_mutex_unlock(&lookup->mutex);
+    }
+
+    if (cancel_id != 0)
+        g_cancellable_disconnect(cancellable, cancel_id);
+
+    g_mutex_lock(&lookup->mutex);
+    if (lookup->addresses != NULL)
+    {
+        *addresses = lookup->addresses;
+        lookup->addresses = NULL;
+    }
+    if (lookup->error != NULL)
+        g_propagate_error(error, g_steal_pointer(&lookup->error));
+    success = !*timed_out && !lookup->cancelled &&
+        *addresses != NULL;
+    g_mutex_unlock(&lookup->mutex);
+    resolver_lookup_unref(lookup);
+    if (!success && !*timed_out &&
+        (cancellable == NULL || !g_cancellable_is_cancelled(cancellable)) &&
+        error != NULL && *error == NULL)
+        g_set_error_literal(error, G_RESOLVER_ERROR, G_RESOLVER_ERROR_INTERNAL,
+                            "Hostname resolution returned no addresses");
+    return success;
+}
+
+static struct curl_slist *
+resolver_addresses_to_curl(const gchar *host, gint port, GList *addresses)
+{
+    GString *entry = g_string_new(NULL);
+    GList *item;
+    struct curl_slist *resolve = NULL;
+
+    g_string_append_printf(entry, "%s:%d:", host, port);
+    for (item = addresses; item != NULL; item = item->next)
+    {
+        gchar *ip = g_inet_address_to_string(G_INET_ADDRESS(item->data));
+
+        if (item != addresses)
+            g_string_append_c(entry, ',');
+        if (g_inet_address_get_family(G_INET_ADDRESS(item->data)) ==
+            G_SOCKET_FAMILY_IPV6)
+            g_string_append_printf(entry, "[%s]", ip);
+        else
+            g_string_append(entry, ip);
+        g_free(ip);
+    }
+    resolve = curl_slist_append(NULL, entry->str);
+    g_string_free(entry, TRUE);
+    return resolve;
+}
+
+static gchar *
+proxy_environment_for_url(const gchar *url)
 {
     GUri *uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-    gboolean is_ip = uri != NULL &&
-        g_hostname_is_ip_address(g_uri_get_host(uri));
+    const gchar *scheme = uri != NULL ? g_uri_get_scheme(uri) : NULL;
+    const gchar *proxy = NULL;
+    gchar *variable = NULL;
+
+    if (scheme != NULL)
+    {
+        variable = g_strdup_printf("%s_proxy", scheme);
+        proxy = g_getenv(variable);
+        if (proxy == NULL && g_ascii_strcasecmp(scheme, "http") != 0)
+        {
+            gchar *upper = g_ascii_strup(variable, -1);
+            proxy = g_getenv(upper);
+            g_free(upper);
+        }
+    }
+#ifdef G_OS_WIN32
+    else if (g_getenv("HTTP_PROXY") != NULL)
+        proxy = g_getenv("HTTP_PROXY");
+#endif
+    if (proxy == NULL)
+        proxy = g_getenv("all_proxy");
+    if (proxy == NULL)
+        proxy = g_getenv("ALL_PROXY");
 
     if (uri != NULL)
         g_uri_unref(uri);
-    return is_ip;
+    g_free(variable);
+    return proxy != NULL && *proxy != '\0' ? g_strdup(proxy) : NULL;
+}
+
+static gboolean
+no_proxy_matches(const gchar *host, gint port, const gchar *no_proxy)
+{
+    gchar **entries;
+    guint i;
+    gchar *ascii_host = g_hostname_to_ascii(host);
+    gchar *lower_host = g_ascii_strdown(ascii_host != NULL ? ascii_host : host,
+                                        -1);
+    gboolean matches = FALSE;
+
+    if (no_proxy == NULL || *no_proxy == '\0')
+    {
+        g_free(ascii_host);
+        g_free(lower_host);
+        return FALSE;
+    }
+    entries = g_strsplit(no_proxy, ",", -1);
+    for (i = 0; entries[i] != NULL && !matches; i++)
+    {
+        gchar *entry = g_strstrip(entries[i]);
+        gchar *entry_host = entry;
+        gchar *port_separator = NULL;
+        gint entry_port = -1;
+        gchar *lower_entry;
+
+        if (g_strcmp0(entry, "*") == 0)
+        {
+            matches = TRUE;
+            continue;
+        }
+        if (*entry == '[')
+        {
+            gchar *close = strchr(entry, ']');
+            if (close != NULL)
+            {
+                *close = '\0';
+                entry_host = entry + 1;
+                if (close[1] == ':' && g_ascii_isdigit(close[2]))
+                    entry_port = (gint) g_ascii_strtoll(close + 2, NULL, 10);
+            }
+        }
+        else
+        {
+            gchar *first_colon = strchr(entry, ':');
+            gchar *last_colon = strrchr(entry, ':');
+            if (first_colon != NULL && first_colon == last_colon &&
+                g_ascii_isdigit(first_colon[1]))
+            {
+                port_separator = first_colon;
+                entry_port = (gint) g_ascii_strtoll(first_colon + 1,
+                                                     NULL, 10);
+                *port_separator = '\0';
+            }
+        }
+        if (entry_port >= 0 && entry_port != port)
+            continue;
+        if (g_str_has_prefix(entry_host, "*."))
+            entry_host += 2;
+        else if (entry_host[0] == '.')
+            entry_host++;
+
+        {
+            GError *mask_error = NULL;
+            GInetAddressMask *mask =
+                g_inet_address_mask_new_from_string(entry_host, &mask_error);
+            GInetAddress *address = g_inet_address_new_from_string(host);
+            if (mask != NULL && address != NULL)
+                matches = g_inet_address_mask_matches(mask, address);
+            g_clear_object(&mask);
+            g_clear_object(&address);
+            g_clear_error(&mask_error);
+        }
+        if (matches)
+            continue;
+
+        lower_entry = g_ascii_strdown(entry_host, -1);
+        if (g_strcmp0(lower_host, lower_entry) == 0 ||
+            (strlen(lower_host) > strlen(lower_entry) &&
+             g_str_has_suffix(lower_host, lower_entry) &&
+             lower_host[strlen(lower_host) - strlen(lower_entry) - 1] == '.'))
+            matches = TRUE;
+        g_free(lower_entry);
+    }
+    g_strfreev(entries);
+    g_free(ascii_host);
+    g_free(lower_host);
+    return matches;
+}
+
+static gboolean
+prepare_curl_resolve(const gchar *url, guint attempt, guint timeout_ms,
+                     GCancellable *cancellable,
+                     struct curl_slist **resolve_entries,
+                     gchar **proxy_url, gchar **no_proxy,
+                     gchar **request_host, gint *request_port,
+                     gboolean *request_is_https,
+                     gboolean *dns_timed_out, GError **error)
+{
+    GUri *uri;
+    const gchar *uri_host;
+    const gchar *scheme;
+    gchar *host;
+    gboolean use_proxy;
+    GList *addresses = NULL;
+    gboolean success = TRUE;
+
+    *resolve_entries = NULL;
+    *proxy_url = proxy_environment_for_url(url);
+    *no_proxy = g_strdup(g_getenv("no_proxy") != NULL ?
+                         g_getenv("no_proxy") : g_getenv("NO_PROXY"));
+    *request_host = NULL;
+    *dns_timed_out = FALSE;
+    uri = g_uri_parse(url, G_URI_FLAGS_NONE, error);
+    if (uri == NULL)
+        return FALSE;
+    uri_host = g_uri_get_host(uri);
+    scheme = g_uri_get_scheme(uri);
+    if (uri_host == NULL || scheme == NULL ||
+        (g_ascii_strcasecmp(scheme, "http") != 0 &&
+         g_ascii_strcasecmp(scheme, "https") != 0))
+    {
+        g_set_error_literal(error, g_quark_from_static_string("orbital-source"),
+                            1, "Orbital-data source URL must use HTTP or HTTPS");
+        g_uri_unref(uri);
+        return FALSE;
+    }
+    host = g_hostname_to_ascii(uri_host);
+    if (host == NULL)
+    {
+        g_set_error_literal(error, g_quark_from_static_string("orbital-source"),
+                            1, "Could not convert URL host to ASCII");
+        g_uri_unref(uri);
+        return FALSE;
+    }
+    *request_host = g_strdup(host);
+    *request_is_https = g_ascii_strcasecmp(scheme, "https") == 0;
+    *request_port = g_uri_get_port(uri);
+    if (*request_port < 0)
+        *request_port = *request_is_https ? 443 : 80;
+
+    use_proxy = *proxy_url != NULL &&
+        !no_proxy_matches(host, *request_port, *no_proxy);
+
+    if (use_proxy)
+    {
+        gchar *proxy_parse_url = NULL;
+        GUri *proxy_uri;
+        const gchar *proxy_host;
+        const gchar *proxy_scheme;
+        gint proxy_port;
+
+        if (g_uri_peek_scheme(*proxy_url) != NULL)
+            proxy_parse_url = g_strdup(*proxy_url);
+        else
+            proxy_parse_url = g_strdup_printf("http://%s", *proxy_url);
+        proxy_uri = g_uri_parse(proxy_parse_url, G_URI_FLAGS_NONE, error);
+        g_free(proxy_parse_url);
+        if (proxy_uri == NULL)
+        {
+            g_uri_unref(uri);
+            g_free(host);
+            return FALSE;
+        }
+        proxy_host = g_uri_get_host(proxy_uri);
+        proxy_scheme = g_uri_get_scheme(proxy_uri);
+        proxy_port = g_uri_get_port(proxy_uri);
+        if (proxy_host == NULL)
+        {
+            g_set_error_literal(error,
+                                g_quark_from_static_string("orbital-source"),
+                                1, "Proxy URL has no host");
+            success = FALSE;
+        }
+        else if (proxy_port < 0)
+            proxy_port = proxy_scheme != NULL &&
+                (g_ascii_strncasecmp(proxy_scheme, "https", 5) == 0) ?
+                443 : g_ascii_strncasecmp(proxy_scheme, "socks", 5) == 0 ?
+                1080 : 80;
+        if (success && proxy_host != NULL &&
+            !g_hostname_is_ip_address(proxy_host))
+        {
+            GList *proxy_addresses = NULL;
+            gchar *proxy_ascii_host = g_hostname_to_ascii(proxy_host);
+            if (!resolve_hostname_bounded(proxy_ascii_host, attempt,
+                                          timeout_ms, cancellable,
+                                          &proxy_addresses, dns_timed_out,
+                                          error))
+                success = FALSE;
+            else
+                *resolve_entries = resolver_addresses_to_curl(
+                    proxy_ascii_host, proxy_port, proxy_addresses);
+            if (proxy_addresses != NULL)
+                g_resolver_free_addresses(proxy_addresses);
+            g_free(proxy_ascii_host);
+        }
+        g_uri_unref(proxy_uri);
+    }
+    else if (!g_hostname_is_ip_address(host))
+    {
+        if (!resolve_hostname_bounded(host, attempt, timeout_ms, cancellable,
+                                      &addresses, dns_timed_out, error))
+            success = FALSE;
+        else
+            *resolve_entries = resolver_addresses_to_curl(host, *request_port,
+                                                           addresses);
+    }
+    if (addresses != NULL)
+        g_resolver_free_addresses(addresses);
+    g_free(host);
+    g_uri_unref(uri);
+    return success;
 }
 
 static void
@@ -437,21 +877,20 @@ orbital_source_download_sync(const OrbitalSource *source,
                              GError **error)
 {
     CURL *curl;
-    CURLcode res;
+    CURLcode res = CURLE_OK;
     CurlDownloadContext context = {0};
     struct curl_slist *headers = NULL;
+    gchar *initial_url = NULL;
+    gchar *request_host = NULL;
+    gchar *primary_ip = NULL;
+    gchar *last_resolver_error = NULL;
     glong http_status = 0;
-    OrbitalDownloadResult *result;
-    gchar *effective_url = NULL;
-    gboolean request_is_https;
-    gboolean request_host_is_ip;
-    gdouble name_lookup_seconds = 0.0;
+    OrbitalDownloadResult *result = NULL;
+    gboolean request_is_https = FALSE;
     gdouble connect_seconds = 0.0;
     gdouble appconnect_seconds = 0.0;
     gint64 operation_started;
     gint64 deadline;
-    char *primary_ip = NULL;
-    gchar *request_host = NULL;
     guint attempt;
 
     g_return_val_if_fail(source != NULL && output != NULL, FALSE);
@@ -472,29 +911,13 @@ orbital_source_download_sync(const OrbitalSource *source,
     }
     context.body = g_string_new(NULL);
     if (g_strcmp0(source->id, BUILTIN_CELESTRAK_ID) == 0)
-    {
-        effective_url = g_strdup_printf(
+        initial_url = g_strdup_printf(
             "https://celestrak.org/NORAD/elements/gp.php?"
             "GROUP=%s&FORMAT=json",
             source->group != NULL ? source->group : "active");
-        curl_easy_setopt(curl, CURLOPT_URL, effective_url);
-    }
     else
-        curl_easy_setopt(curl, CURLOPT_URL, source->url);
-    {
-        const gchar *request_url = effective_url != NULL ?
-            effective_url : source->url;
-        GUri *uri = g_uri_parse(request_url, G_URI_FLAGS_NONE, NULL);
-
-        request_is_https = url_is_https(request_url);
-        request_host_is_ip = url_has_ip_host(request_url);
-        if (uri != NULL)
-        {
-            request_host = g_strdup(g_uri_get_host(uri));
-            g_uri_unref(uri);
-        }
-    }
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        initial_url = g_strdup(source->url);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
                      ORBITAL_SOURCE_CONNECT_TIMEOUT_SECONDS * 1000L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -533,35 +956,146 @@ orbital_source_download_sync(const OrbitalSource *source,
         ORBITAL_SOURCE_TIMEOUT_SECONDS * G_USEC_PER_SEC;
     for (attempt = 0; ; attempt++)
     {
-        gint64 remaining = deadline - g_get_monotonic_time();
-        long remaining_ms;
-
-        if (remaining <= 0)
-        {
-            res = CURLE_OPERATION_TIMEDOUT;
-            break;
-        }
-        remaining_ms = (long) MAX(1, (remaining + 999) / 1000);
-        context.tcp_connected = FALSE;
-        context.tls_started = FALSE;
         context.dns_resolution_timed_out = FALSE;
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
-                         MIN(remaining_ms,
-                             ORBITAL_SOURCE_CONNECT_TIMEOUT_SECONDS * 1000L));
-#ifdef GPREDICT_TESTING
-        if (!request_host_is_ip && resolver_test_hook != NULL &&
-            resolver_test_hook(request_host, attempt,
-                              resolver_test_hook_data))
         {
-            context.dns_resolution_timed_out = TRUE;
-            res = CURLE_OPERATION_TIMEDOUT;
+            gchar *current_url = g_strdup(initial_url);
+            guint redirect_count = 0;
+
+            while (TRUE)
+            {
+                gint64 now = g_get_monotonic_time();
+                gint64 remaining = deadline - now;
+                gint64 connect_deadline;
+                gint64 connect_remaining;
+                gint request_port = 0;
+                guint resolver_timeout_ms;
+                struct curl_slist *resolve_entries = NULL;
+                gchar *proxy_url = NULL;
+                gchar *no_proxy = NULL;
+                gboolean dns_timed_out = FALSE;
+                GError *resolve_error = NULL;
+
+                if (remaining <= 0)
+                {
+                    res = CURLE_OPERATION_TIMEDOUT;
+                    break;
+                }
+                resolver_timeout_ms = (guint) MIN(
+                    ORBITAL_SOURCE_CONNECT_TIMEOUT_SECONDS * 1000L,
+                    MAX(1, (remaining + 999) / 1000));
+                connect_deadline = now +
+                    (gint64) resolver_timeout_ms * 1000;
+                g_clear_pointer(&request_host, g_free);
+                if (!prepare_curl_resolve(
+                        current_url, attempt, resolver_timeout_ms,
+                        cancellable, &resolve_entries, &proxy_url,
+                        &no_proxy, &request_host,
+                        &request_port, &request_is_https, &dns_timed_out,
+                        &resolve_error))
+                {
+                    context.dns_resolution_timed_out = dns_timed_out &&
+                        remaining >=
+                        ORBITAL_SOURCE_CONNECT_TIMEOUT_SECONDS * 1000L * 1000L;
+                    g_clear_pointer(&last_resolver_error, g_free);
+                    if (resolve_error != NULL)
+                        last_resolver_error = g_strdup(resolve_error->message);
+                    g_clear_error(&resolve_error);
+                    res = dns_timed_out ? CURLE_OPERATION_TIMEDOUT :
+                        cancellable != NULL &&
+                        g_cancellable_is_cancelled(cancellable) ?
+                        CURLE_ABORTED_BY_CALLBACK : CURLE_COULDNT_RESOLVE_HOST;
+                    curl_slist_free_all(resolve_entries);
+                    g_free(proxy_url);
+                    g_free(no_proxy);
+                    break;
+                }
+                g_clear_error(&resolve_error);
+                connect_seconds = 0.0;
+                appconnect_seconds = 0.0;
+                g_clear_pointer(&primary_ip, g_free);
+                remaining = deadline - g_get_monotonic_time();
+                connect_remaining = connect_deadline - g_get_monotonic_time();
+                if (remaining <= 0 || connect_remaining <= 0)
+                {
+                    context.dns_resolution_timed_out =
+                        remaining > 0 && connect_remaining <= 0;
+                    res = CURLE_OPERATION_TIMEDOUT;
+                    curl_slist_free_all(resolve_entries);
+                    g_free(proxy_url);
+                    g_free(no_proxy);
+                    break;
+                }
+
+                context.tcp_connected = FALSE;
+                context.tls_started = FALSE;
+                curl_easy_setopt(curl, CURLOPT_URL, current_url);
+                curl_easy_setopt(curl, CURLOPT_PROXY,
+                                 proxy_url != NULL ? proxy_url : "");
+                curl_easy_setopt(curl, CURLOPT_NOPROXY, no_proxy);
+                curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve_entries);
+                curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,
+                                 (long) MAX(1, (remaining + 999) / 1000));
+                curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
+                                 (long) MAX(1, (connect_remaining + 999) /
+                                            1000));
+                http_status = 0;
+                res = curl_easy_perform(curl);
+                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
+                curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME, &connect_seconds);
+                curl_easy_getinfo(curl, CURLINFO_APPCONNECT_TIME,
+                                  &appconnect_seconds);
+                {
+                    char *connected_ip = NULL;
+                    curl_easy_getinfo(curl, CURLINFO_PRIMARY_IP, &connected_ip);
+                    g_free(primary_ip);
+                    primary_ip = connected_ip != NULL ?
+                        g_strdup(connected_ip) : NULL;
+                }
+                curl_easy_setopt(curl, CURLOPT_RESOLVE, NULL);
+                curl_slist_free_all(resolve_entries);
+                g_free(proxy_url);
+                g_free(no_proxy);
+
+                if (res != CURLE_OK ||
+                    !(http_status == 301 || http_status == 302 ||
+                      http_status == 303 || http_status == 307 ||
+                      http_status == 308) || context.location == NULL)
+                    break;
+                if (redirect_count >= 10)
+                {
+                    res = CURLE_TOO_MANY_REDIRECTS;
+                    break;
+                }
+                {
+                    GError *redirect_error = NULL;
+                    gchar *next_url = g_uri_resolve_relative(
+                        current_url, context.location, G_URI_FLAGS_NONE,
+                        &redirect_error);
+                    if (next_url == NULL)
+                    {
+                        g_clear_pointer(&last_resolver_error, g_free);
+                        last_resolver_error = g_strdup(
+                            redirect_error != NULL ? redirect_error->message :
+                            "Invalid redirect URL");
+                        g_clear_error(&redirect_error);
+                        res = CURLE_URL_MALFORMAT;
+                        break;
+                    }
+                    g_free(current_url);
+                    current_url = next_url;
+                }
+                redirect_count++;
+                g_string_truncate(context.body, 0);
+                g_clear_pointer(&context.content_type, g_free);
+                g_clear_pointer(&context.etag, g_free);
+                g_clear_pointer(&context.last_modified, g_free);
+                g_clear_pointer(&context.location, g_free);
+            }
+            g_free(current_url);
         }
-        else
-#endif
-            res = curl_easy_perform(curl);
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
+
         if (attempt >= 2 ||
+            context.dns_resolution_timed_out ||
             (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) ||
             (res == CURLE_OK && http_status >= 200 && http_status < 300) ||
             (res == CURLE_OK && http_status == 304) ||
@@ -572,6 +1106,7 @@ orbital_source_download_sync(const OrbitalSource *source,
         g_clear_pointer(&context.content_type, g_free);
         g_clear_pointer(&context.etag, g_free);
         g_clear_pointer(&context.last_modified, g_free);
+        g_clear_pointer(&context.location, g_free);
         retry_delay(cancellable, (guint) (100000u << attempt));
         if (cancellable != NULL && g_cancellable_is_cancelled(cancellable))
         {
@@ -579,12 +1114,7 @@ orbital_source_download_sync(const OrbitalSource *source,
             break;
         }
     }
-    curl_easy_getinfo(curl, CURLINFO_NAMELOOKUP_TIME, &name_lookup_seconds);
-    curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME, &connect_seconds);
-    curl_easy_getinfo(curl, CURLINFO_APPCONNECT_TIME, &appconnect_seconds);
-    curl_easy_getinfo(curl, CURLINFO_PRIMARY_IP, &primary_ip);
-    g_free(effective_url);
-    effective_url = NULL;
+
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
@@ -605,8 +1135,7 @@ orbital_source_download_sync(const OrbitalSource *source,
                  (primary_ip != NULL && *primary_ip != '\0')))
                 phase = "TLS handshake";
             else if (connect_seconds == 0.0 && !context.tcp_connected)
-                phase = (name_lookup_seconds > 0.0 || request_host_is_ip) ?
-                    "TCP connection" : "DNS resolution";
+                phase = "TCP connection";
             else if (request_is_https && appconnect_seconds == 0.0)
                 phase = "TLS handshake";
             else if (g_get_monotonic_time() - operation_started <
@@ -617,6 +1146,15 @@ orbital_source_download_sync(const OrbitalSource *source,
                         2, "Download %s timeout: %s", phase,
                         curl_easy_strerror(res));
         }
+        else if (res == CURLE_COULDNT_RESOLVE_HOST &&
+                 last_resolver_error != NULL)
+            g_set_error(error, g_quark_from_static_string("orbital-source"), 2,
+                        "Download DNS resolution failed: %s",
+                        last_resolver_error);
+        else if (res == CURLE_URL_MALFORMAT &&
+                 last_resolver_error != NULL)
+            g_set_error(error, g_quark_from_static_string("orbital-source"), 2,
+                        "Download redirect failed: %s", last_resolver_error);
         else
             g_set_error(error, g_quark_from_static_string("orbital-source"), 2,
                         "Download failed: %s", curl_easy_strerror(res));
@@ -624,7 +1162,11 @@ orbital_source_download_sync(const OrbitalSource *source,
         g_free(context.content_type);
         g_free(context.etag);
         g_free(context.last_modified);
+        g_free(context.location);
         g_free(request_host);
+        g_free(primary_ip);
+        g_free(initial_url);
+        g_free(last_resolver_error);
         return FALSE;
     }
     if (http_status == 304)
@@ -636,7 +1178,11 @@ orbital_source_download_sync(const OrbitalSource *source,
         result->etag = context.etag;
         result->last_modified = context.last_modified;
         g_string_free(context.body, TRUE);
+        g_free(context.location);
         g_free(request_host);
+        g_free(primary_ip);
+        g_free(initial_url);
+        g_free(last_resolver_error);
         *output = result;
         return TRUE;
     }
@@ -648,7 +1194,11 @@ orbital_source_download_sync(const OrbitalSource *source,
         g_free(context.content_type);
         g_free(context.etag);
         g_free(context.last_modified);
+        g_free(context.location);
         g_free(request_host);
+        g_free(primary_ip);
+        g_free(initial_url);
+        g_free(last_resolver_error);
         return FALSE;
     }
     if (context.body->len == 0)
@@ -659,7 +1209,11 @@ orbital_source_download_sync(const OrbitalSource *source,
         g_free(context.content_type);
         g_free(context.etag);
         g_free(context.last_modified);
+        g_free(context.location);
         g_free(request_host);
+        g_free(primary_ip);
+        g_free(initial_url);
+        g_free(last_resolver_error);
         return FALSE;
     }
     if (context.content_type != NULL)
@@ -681,7 +1235,11 @@ orbital_source_download_sync(const OrbitalSource *source,
             g_free(context.content_type);
             g_free(context.etag);
             g_free(context.last_modified);
+            g_free(context.location);
             g_free(request_host);
+            g_free(primary_ip);
+            g_free(initial_url);
+            g_free(last_resolver_error);
             return FALSE;
         }
         g_free(media_type);
@@ -694,7 +1252,11 @@ orbital_source_download_sync(const OrbitalSource *source,
     result->etag = context.etag;
     result->last_modified = context.last_modified;
     result->http_status = http_status;
+    g_free(context.location);
     g_free(request_host);
+    g_free(primary_ip);
+    g_free(initial_url);
+    g_free(last_resolver_error);
     *output = result;
     return TRUE;
 }

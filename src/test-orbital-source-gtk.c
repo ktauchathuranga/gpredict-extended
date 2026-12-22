@@ -1,4 +1,5 @@
 #include <gtk/gtk.h>
+#include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <math.h>
 
@@ -16,7 +17,9 @@
 #include "predict-tools.h"
 #include "sat-cfg.h"
 
-extern GtkWidget *app;
+#define main gpredict_application_main
+#include "main.c"
+#undef main
 
 GtkWidget *menubar_test_orbital_sources_action(void);
 
@@ -32,8 +35,6 @@ typedef struct
     gboolean saw_cancellation;
     gboolean finished;
 } GtkAcceptanceState;
-
-GtkWidget *app;
 
 static GtkWidget *
 find_window(const gchar *title)
@@ -539,6 +540,9 @@ test_real_source_manager_signals(void)
 
     state.directory = g_dir_make_tmp("gpredict-gtk-source-XXXXXX", &error);
     g_assert_no_error(error);
+    app = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(app), "Gpredict test parent");
+    gtk_widget_show(app);
     state.port_path = g_build_filename(state.directory, "port", NULL);
     server_path = g_build_filename(state.directory, "server.py", NULL);
     g_assert_true(g_file_set_contents(server_path, script, -1, &error));
@@ -578,6 +582,8 @@ test_real_source_manager_signals(void)
     g_subprocess_force_exit(state.server);
     g_subprocess_wait(state.server, NULL, NULL);
     g_object_unref(state.server);
+    gtk_widget_destroy(app);
+    app = NULL;
     g_remove(server_path);
     g_remove(state.port_path);
     g_remove(config);
@@ -919,6 +925,396 @@ test_production_module_manager_refresh(void)
     g_free(directory);
 }
 
+typedef enum
+{
+    LEGACY_TLE_SHUTDOWN_CANCEL,
+    LEGACY_TLE_SHUTDOWN_AFTER_DOWNLOAD
+} LegacyTleShutdownMode;
+
+typedef struct
+{
+    GSocketListener *listener;
+    GMutex mutex;
+    GCond cond;
+    gboolean request_started;
+    gboolean response_released;
+    gboolean response_written;
+    gboolean server_finished;
+    guint request_count;
+} LegacyTleProvider;
+
+typedef struct
+{
+    LegacyTleShutdownMode mode;
+    LegacyTleProvider provider;
+    GMutex worker_mutex;
+    GCond worker_cond;
+    gboolean worker_returned;
+    gboolean window_destroyed;
+    gboolean destroyed_while_tle_running;
+    gboolean app_pointer_cleared;
+    gboolean gtk_responsive_after_destroy;
+    guint rejected_update_count;
+} LegacyTleShutdownState;
+
+static guint legacy_shutdown_refresh_count = 0;
+
+static gpointer
+legacy_tle_provider_thread(gpointer user_data)
+{
+    LegacyTleProvider *provider = user_data;
+    GSocketConnection *connection;
+    GDataInputStream *request;
+    GError *error = NULL;
+    gchar *line;
+    gboolean headers_complete = FALSE;
+    const gchar body[] = "not a valid TLE response\n";
+    gchar *response;
+    gsize bytes_written = 0;
+
+    connection = g_socket_listener_accept(provider->listener, NULL, NULL,
+                                          &error);
+    if (connection == NULL)
+        goto finished;
+
+    request = g_data_input_stream_new(
+        g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+    g_data_input_stream_set_newline_type(request, G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    while ((line = g_data_input_stream_read_line(request, NULL, NULL, &error))
+           != NULL)
+    {
+        if (*line == '\0')
+        {
+            headers_complete = TRUE;
+            g_free(line);
+            break;
+        }
+        g_free(line);
+    }
+
+    g_mutex_lock(&provider->mutex);
+    provider->request_count++;
+    provider->request_started = headers_complete;
+    g_cond_broadcast(&provider->cond);
+    while (headers_complete && !provider->response_released)
+        g_cond_wait(&provider->cond, &provider->mutex);
+    g_mutex_unlock(&provider->mutex);
+
+    if (headers_complete && error == NULL)
+    {
+        response = g_strdup_printf(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            "Content-Length: %" G_GSIZE_FORMAT "\r\n"
+            "Connection: close\r\n\r\n%s",
+            sizeof(body) - 1, body);
+        if (g_output_stream_write_all(
+                g_io_stream_get_output_stream(G_IO_STREAM(connection)),
+                response, strlen(response), &bytes_written, NULL, &error))
+        {
+            g_mutex_lock(&provider->mutex);
+            provider->response_written = TRUE;
+            g_mutex_unlock(&provider->mutex);
+        }
+        g_free(response);
+    }
+    g_object_unref(request);
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+    g_object_unref(connection);
+
+finished:
+    g_mutex_lock(&provider->mutex);
+    provider->server_finished = TRUE;
+    g_cond_broadcast(&provider->cond);
+    g_mutex_unlock(&provider->mutex);
+    g_clear_error(&error);
+    return NULL;
+}
+
+static void
+legacy_tle_provider_release(LegacyTleProvider *provider)
+{
+    g_mutex_lock(&provider->mutex);
+    provider->response_released = TRUE;
+    g_cond_broadcast(&provider->cond);
+    g_mutex_unlock(&provider->mutex);
+}
+
+static gboolean
+legacy_tle_provider_wait_for_request(LegacyTleProvider *provider)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    gboolean started;
+
+    g_mutex_lock(&provider->mutex);
+    while (!provider->request_started && !provider->server_finished &&
+           g_cond_wait_until(&provider->cond, &provider->mutex, deadline))
+        ;
+    started = provider->request_started;
+    g_mutex_unlock(&provider->mutex);
+    return started;
+}
+
+static gboolean
+legacy_tle_worker_wait_for_return(LegacyTleShutdownState *state)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    gboolean returned;
+
+    g_mutex_lock(&state->worker_mutex);
+    while (!state->worker_returned &&
+           g_cond_wait_until(&state->worker_cond, &state->worker_mutex,
+                             deadline))
+        ;
+    returned = state->worker_returned;
+    g_mutex_unlock(&state->worker_mutex);
+    return returned;
+}
+
+static void
+legacy_tle_scheduler_refresh(void)
+{
+    legacy_shutdown_refresh_count++;
+}
+
+static void
+legacy_tle_update_rejected(OrbitalUpdateSummary *summary, GPtrArray *issues,
+                           gpointer user_data)
+{
+    LegacyTleShutdownState *state = user_data;
+
+    g_assert_cmpuint(summary->sources_failed, ==, 1);
+    g_assert_cmpuint(issues->len, ==, 1);
+    g_assert_nonnull(strstr(g_ptr_array_index(issues, 0),
+                            "application is shutting down"));
+    state->rejected_update_count++;
+}
+
+static gboolean
+legacy_tle_shutdown_responsive_idle(gpointer user_data)
+{
+    LegacyTleShutdownState *state = user_data;
+
+    state->gtk_responsive_after_destroy = app == NULL && app_shutting_down &&
+        tle_upd_running && !gtk_shutdown_complete;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+legacy_tle_shutdown_close_window_idle(gpointer user_data)
+{
+    LegacyTleShutdownState *state = user_data;
+
+    if (app != NULL)
+        gtk_window_close(GTK_WINDOW(app));
+    g_idle_add_full(G_PRIORITY_HIGH_IDLE,
+                    legacy_tle_shutdown_responsive_idle, state, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+legacy_tle_window_destroyed(GtkWidget *window, gpointer user_data)
+{
+    LegacyTleShutdownState *state = user_data;
+
+    (void)window;
+    state->window_destroyed = TRUE;
+    state->destroyed_while_tle_running = tle_upd_running;
+    state->app_pointer_cleared = app == NULL;
+}
+
+static void
+legacy_tle_worker_returned(gpointer user_data)
+{
+    LegacyTleShutdownState *state = user_data;
+
+    if (state->mode == LEGACY_TLE_SHUTDOWN_AFTER_DOWNLOAD)
+        g_idle_add_full(G_PRIORITY_HIGH_IDLE,
+                        legacy_tle_shutdown_close_window_idle, state, NULL);
+    g_mutex_lock(&state->worker_mutex);
+    state->worker_returned = TRUE;
+    g_cond_broadcast(&state->worker_cond);
+    g_mutex_unlock(&state->worker_mutex);
+}
+
+static void
+legacy_tle_shutdown_prepare_and_run(LegacyTleShutdownMode mode)
+{
+    const gchar *initial =
+        "[{\"OBJECT_NAME\":\"Shutdown preservation satellite\","
+        "\"NORAD_CAT_ID\":88896,\"EPOCH\":\"2025-01-01T00:00:00Z\","
+        "\"MEAN_MOTION\":15.0,\"ECCENTRICITY\":0.001,"
+        "\"INCLINATION\":45,\"RA_OF_ASC_NODE\":100,"
+        "\"ARG_OF_PERICENTER\":200,\"MEAN_ANOMALY\":10}]";
+    LegacyTleShutdownState state = {0};
+    OmmImportSummary import_summary;
+    GPtrArray *issues = NULL;
+    GError *error = NULL;
+    gchar *confdir;
+    gchar *satdata;
+    gchar *cache;
+    gchar *satfile;
+    gchar *config_file;
+    gchar *baseline = NULL;
+    gchar *after = NULL;
+    gchar *url;
+    guint16 port;
+    GThread *provider_thread;
+
+    confdir = get_user_conf_dir();
+    config_file = g_build_filename(confdir, "gpredict.cfg", NULL);
+    satdata = g_build_filename(confdir, "satdata", NULL);
+    cache = g_build_filename(satdata, "cache", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(cache, 0700), ==, 0);
+
+    satfile = sat_file_name_from_catnum(88896);
+    g_assert_true(omm_import_orbital_data(initial, -1, OMM_FORMAT_JSON,
+                                          satdata, "legacy-shutdown-seed", 1,
+                                          &import_summary, &issues, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(import_summary.added, ==, 1);
+    g_clear_pointer(&issues, g_ptr_array_unref);
+    g_assert_true(g_file_get_contents(satfile, &baseline, NULL, &error));
+    g_assert_no_error(error);
+
+    state.mode = mode;
+    state.provider.listener = g_socket_listener_new();
+    g_mutex_init(&state.provider.mutex);
+    g_cond_init(&state.provider.cond);
+    g_mutex_init(&state.worker_mutex);
+    g_cond_init(&state.worker_cond);
+    port = g_socket_listener_add_any_inet_port(state.provider.listener, NULL,
+                                                &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(port, >, 0);
+    provider_thread = g_thread_new("legacy-tle-http-provider",
+                                   legacy_tle_provider_thread,
+                                   &state.provider);
+
+    url = g_strdup_printf("http://127.0.0.1:%u/legacy-tle", port);
+    sat_cfg_set_str(SAT_CFG_STR_TLE_URLS, url);
+    sat_cfg_set_int(SAT_CFG_INT_TLE_LAST_UPDATE, 1);
+    sat_cfg_set_int(SAT_CFG_INT_TLE_AUTO_UPD_FREQ, TLE_AUTO_UPDATE_DAILY);
+    sat_cfg_set_int(SAT_CFG_INT_TLE_AUTO_UPD_ACTION,
+                    TLE_AUTO_UPDATE_GOAHEAD);
+    orbital_source_scheduler_set_refresh_callback(
+        legacy_tle_scheduler_refresh);
+    orbital_source_scheduler_start();
+
+    gpredict_app_create();
+    g_signal_connect(app, "destroy", G_CALLBACK(legacy_tle_window_destroyed),
+                     &state);
+    gtk_widget_show_all(app);
+
+    tle_worker_returned_test_hook = legacy_tle_worker_returned;
+    tle_worker_returned_test_data = &state;
+    g_assert_true(tle_mon_task(NULL));
+    g_assert_true(tle_upd_running);
+    g_assert_nonnull(tle_upd_thread);
+    g_assert_true(legacy_tle_provider_wait_for_request(&state.provider));
+
+    if (mode == LEGACY_TLE_SHUTDOWN_AFTER_DOWNLOAD)
+    {
+        legacy_tle_provider_release(&state.provider);
+        g_assert_true(legacy_tle_worker_wait_for_return(&state));
+    }
+    else
+    {
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,
+                        legacy_tle_shutdown_close_window_idle, &state, NULL);
+    }
+
+    gtk_main();
+
+    g_assert_true(state.window_destroyed);
+    g_assert_true(state.destroyed_while_tle_running);
+    g_assert_true(state.app_pointer_cleared);
+    g_assert_true(state.gtk_responsive_after_destroy);
+    g_assert_true(state.worker_returned);
+    g_assert_true(app_shutting_down);
+    g_assert_true(orbital_shutdown_complete);
+    g_assert_true(gtk_shutdown_complete);
+    g_assert_cmpuint(gpredict_shutdown_complete_count, ==, 1);
+    g_assert_cmpuint(gpredict_gtk_quit_count, ==, 1);
+    g_assert_cmpuint(tle_reload_idle_count, ==, 1);
+    g_assert_cmpuint(tle_reload_refresh_count, ==, 0);
+    g_assert_false(tle_upd_running);
+    g_assert_null(tle_upd_thread);
+    g_assert_null(tle_upd_cancellable);
+    g_assert_true(orbital_source_scheduler_is_shutting_down());
+    g_assert_cmpuint(legacy_shutdown_refresh_count, ==, 0);
+
+    gpredict_app_destroy(NULL, NULL);
+    g_assert_cmpuint(gpredict_shutdown_complete_count, ==, 1);
+    g_assert_cmpuint(gpredict_gtk_quit_count, ==, 1);
+    orbital_source_scheduler_update_now_async(
+        NULL, NULL, legacy_tle_update_rejected, &state);
+    g_assert_cmpuint(state.rejected_update_count, ==, 1);
+    tle_mon_task(NULL);
+    g_assert_null(tle_upd_thread);
+    g_assert_cmpuint(state.provider.request_count, ==, 1);
+
+    legacy_tle_provider_release(&state.provider);
+    g_thread_join(provider_thread);
+    g_assert_true(state.provider.server_finished);
+    if (mode == LEGACY_TLE_SHUTDOWN_AFTER_DOWNLOAD)
+        g_assert_true(state.provider.response_written);
+
+    g_assert_true(g_file_get_contents(satfile, &after, NULL, &error));
+    g_assert_no_error(error);
+    g_assert_cmpstr(after, ==, baseline);
+
+    gpredict_app_finish(NULL);
+    g_assert_cmpuint(gpredict_app_finish_count, ==, 1);
+    g_assert_true(g_file_test(config_file, G_FILE_TEST_IS_REGULAR));
+
+    tle_worker_returned_test_hook = NULL;
+    tle_worker_returned_test_data = NULL;
+    orbital_source_scheduler_set_refresh_callback(NULL);
+    g_socket_listener_close(state.provider.listener);
+    g_object_unref(state.provider.listener);
+    g_cond_clear(&state.provider.cond);
+    g_mutex_clear(&state.provider.mutex);
+    g_cond_clear(&state.worker_cond);
+    g_mutex_clear(&state.worker_mutex);
+    g_free(after);
+    g_free(baseline);
+    g_free(url);
+    g_remove(satfile);
+    g_remove(config_file);
+    g_rmdir(cache);
+    g_rmdir(satdata);
+    g_free(satfile);
+    g_free(config_file);
+    g_free(cache);
+    g_free(satdata);
+    g_free(confdir);
+}
+
+static void
+test_legacy_tle_shutdown_during_download(void)
+{
+    if (g_test_subprocess())
+    {
+        legacy_tle_shutdown_prepare_and_run(LEGACY_TLE_SHUTDOWN_CANCEL);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 15 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
+static void
+test_legacy_tle_shutdown_after_download(void)
+{
+    if (g_test_subprocess())
+    {
+        legacy_tle_shutdown_prepare_and_run(
+            LEGACY_TLE_SHUTDOWN_AFTER_DOWNLOAD);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 15 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -938,6 +1334,10 @@ main(int argc, char **argv)
                     test_application_satellite_reload_and_propagation);
     g_test_add_func("/gtk/application/production-module-manager-refresh",
                     test_production_module_manager_refresh);
+    g_test_add_func("/gtk/application/legacy-tle-shutdown-during-download",
+                    test_legacy_tle_shutdown_during_download);
+    g_test_add_func("/gtk/application/legacy-tle-shutdown-after-download",
+                    test_legacy_tle_shutdown_after_download);
     {
         gint result = g_test_run();
         gchar *user_config = g_build_filename(config, "Gpredict", NULL);

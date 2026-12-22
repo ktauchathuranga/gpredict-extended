@@ -72,6 +72,20 @@ static guint    tle_mon_id = 0;
 
 /* flag indicating whether TLE update is running */
 static gboolean tle_upd_running = FALSE;
+static GThread *tle_upd_thread = NULL;
+static GCancellable *tle_upd_cancellable = NULL;
+static gboolean orbital_shutdown_complete = FALSE;
+static gboolean gtk_shutdown_complete = FALSE;
+
+#ifdef GPREDICT_GTK_TESTING
+static void (*tle_worker_returned_test_hook)(gpointer) = NULL;
+static gpointer tle_worker_returned_test_data = NULL;
+static guint gpredict_shutdown_complete_count = 0;
+static guint gpredict_gtk_quit_count = 0;
+static guint gpredict_app_finish_count = 0;
+static guint tle_reload_idle_count = 0;
+static guint tle_reload_refresh_count = 0;
+#endif
 
 /* flag indicating whether user has been notified of TLE update */
 static gboolean tle_upd_note_sent = FALSE;
@@ -80,9 +94,12 @@ static gboolean app_shutting_down = FALSE;
 
 /* private function prototypes */
 static void     gpredict_app_create(void);
+static void     gpredict_app_connect_signals(GtkWidget *);
+static void     gpredict_app_finish(GOptionContext *);
 static gint     gpredict_app_delete(GtkWidget *, GdkEvent *, gpointer);
 static void     gpredict_app_destroy(GtkWidget *, gpointer);
 static void     gpredict_shutdown_complete(gpointer);
+static void     gpredict_finish_shutdown_if_ready(void);
 static gboolean gpredict_app_config(GtkWidget *, GdkEventConfigure *,
                                     gpointer);
 static gboolean gpredict_signal_cb(gpointer user_data);
@@ -178,10 +195,20 @@ int main(int argc, char *argv[])
 #endif
 
     gtk_main();
+    gpredict_app_finish(context);
+
+    return 0;
+}
+
+static void
+gpredict_app_finish(GOptionContext *context)
+{
+#ifdef GPREDICT_GTK_TESTING
+    gpredict_app_finish_count++;
+#endif
     orbital_source_scheduler_stop();
-
-    g_option_context_free(context);
-
+    if (context != NULL)
+        g_option_context_free(context);
     sat_cfg_save();
     sat_log_close();
     sat_cfg_close();
@@ -189,8 +216,6 @@ int main(int argc, char *argv[])
 #ifdef _WIN32
     CloseWinSock2();
 #endif
-
-    return 0;
 }
 
 #ifdef _WIN32
@@ -278,13 +303,7 @@ static void gpredict_app_create()
     g_free(title);
     g_free(icon);
 
-    /* connect delete and destroy signals */
-    g_signal_connect(G_OBJECT(app), "delete_event",
-                     G_CALLBACK(gpredict_app_delete), NULL);
-    g_signal_connect(G_OBJECT(app), "configure_event",
-                     G_CALLBACK(gpredict_app_config), NULL);
-    g_signal_connect(G_OBJECT(app), "destroy",
-                     G_CALLBACK(gpredict_app_destroy), NULL);
+    gpredict_app_connect_signals(app);
 
 #ifdef _WIN32
     signal(SIGTERM, gpredict_sig_handler);
@@ -293,6 +312,19 @@ static void gpredict_app_create()
     g_unix_signal_add(SIGTERM, gpredict_signal_cb, NULL);
     g_unix_signal_add(SIGINT, gpredict_signal_cb, NULL);
 #endif
+}
+
+static void
+gpredict_app_connect_signals(GtkWidget *window)
+{
+    /* The application and GTK integration test share the same window
+     * lifecycle handlers. */
+    g_signal_connect(G_OBJECT(window), "delete_event",
+                     G_CALLBACK(gpredict_app_delete), NULL);
+    g_signal_connect(G_OBJECT(window), "configure_event",
+                     G_CALLBACK(gpredict_app_config), NULL);
+    g_signal_connect(G_OBJECT(window), "destroy",
+                     G_CALLBACK(gpredict_app_destroy), NULL);
 }
 
 /**
@@ -347,6 +379,20 @@ static gint gpredict_app_delete(GtkWidget * widget, GdkEvent * event,
     return FALSE;
 }
 
+static void
+gpredict_finish_shutdown_if_ready(void)
+{
+    if (app_shutting_down && orbital_shutdown_complete &&
+        !tle_upd_running && !gtk_shutdown_complete)
+    {
+        gtk_shutdown_complete = TRUE;
+#ifdef GPREDICT_GTK_TESTING
+        gpredict_gtk_quit_count++;
+#endif
+        gtk_main_quit();
+    }
+}
+
 /**
  * Handle destroy signals.
  *
@@ -386,7 +432,11 @@ static void
 gpredict_shutdown_complete(gpointer user_data)
 {
     (void)user_data;
-    gtk_main_quit();
+#ifdef GPREDICT_GTK_TESTING
+    gpredict_shutdown_complete_count++;
+#endif
+    orbital_shutdown_complete = TRUE;
+    gpredict_finish_shutdown_if_ready();
 }
 
 /**
@@ -543,14 +593,31 @@ static gboolean tle_mon_task(gpointer data)
             sat_log_log(SAT_LOG_LEVEL_DEBUG,
                         _("%s: Starting new update thread."), __func__);
 
-            /** FIXME: store thread and destroy on exit? **/
-            g_thread_try_new(_("gpredict_tle_update"), update_tle_thread, NULL,
-                             &err);
+            if (app_shutting_down || tle_upd_running)
+                return TRUE;
+            tle_upd_running = TRUE;
+            tle_upd_cancellable = g_cancellable_new();
+            {
+                GCancellable *worker_cancellable =
+                    g_object_ref(tle_upd_cancellable);
+                GThread *thread = g_thread_try_new(
+                    _("gpredict_tle_update"), update_tle_thread,
+                    worker_cancellable, &err);
+                if (thread != NULL)
+                    tle_upd_thread = thread;
+                else
+                    g_object_unref(worker_cancellable);
+            }
 
             if (err != NULL)
+            {
                 sat_log_log(SAT_LOG_LEVEL_ERROR,
                             _("%s: Failed to create TLE update thread (%s)"),
                             __func__, err->message);
+                g_clear_error(&err);
+                tle_upd_running = FALSE;
+                g_clear_object(&tle_upd_cancellable);
+            }
 
         }
         else if (!tle_upd_note_sent)
@@ -595,13 +662,10 @@ static void tle_mon_stop()
 
     }
 
-    /* if TLE update is running wait until it is finished */
-    while (tle_upd_running)
-    {
-        /* iterate the main loop so the reload idle callback can run */
-        g_main_context_iteration(NULL, FALSE);
-        g_usleep(1000);
-    }
+    /* A running TLE update completes through reload_sats_idle_cb(). Keep the
+     * GTK loop responsive while that callback drains the worker. */
+    if (tle_upd_cancellable != NULL)
+        g_cancellable_cancel(tle_upd_cancellable);
 }
 
 /* Reload satellites on the main loop after a TLE update. */
@@ -609,8 +673,29 @@ static gboolean reload_sats_idle_cb(gpointer data)
 {
     (void)data;
 
-    mod_mgr_reload_sats();
+#ifdef GPREDICT_GTK_TESTING
+    tle_reload_idle_count++;
+#endif
+
+    if (!app_shutting_down)
+    {
+#ifdef GPREDICT_GTK_TESTING
+        tle_reload_refresh_count++;
+#endif
+        mod_mgr_reload_sats();
+    }
+    if (tle_upd_thread != NULL)
+    {
+        GThread *thread = tle_upd_thread;
+
+        tle_upd_thread = NULL;
+        /* The worker posts this callback immediately before returning. Join
+         * it here so app-owned cleanup cannot race its final instructions. */
+        g_thread_join(thread);
+    }
     tle_upd_running = FALSE;
+    g_clear_object(&tle_upd_cancellable);
+    gpredict_finish_shutdown_if_ready();
 
     return G_SOURCE_REMOVE;
 }
@@ -618,13 +703,17 @@ static gboolean reload_sats_idle_cb(gpointer data)
 /* Thread function which invokes TLE update */
 static          gpointer update_tle_thread(gpointer data)
 {
-    (void)data;
+    tle_update_from_network_cancellable(TRUE, NULL, NULL, NULL,
+                                        G_CANCELLABLE(data));
+    g_object_unref(data);
 
-    tle_upd_running = TRUE;
-    tle_update_from_network(TRUE, NULL, NULL, NULL);
+#ifdef GPREDICT_GTK_TESTING
+    if (tle_worker_returned_test_hook != NULL)
+        tle_worker_returned_test_hook(tle_worker_returned_test_data);
+#endif
 
     /* reloading touches GTK, so run it on the main thread, not here */
-    gdk_threads_add_idle(reload_sats_idle_cb, NULL);
+    g_idle_add(reload_sats_idle_cb, NULL);
 
     return NULL;
 }

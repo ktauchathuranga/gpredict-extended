@@ -142,6 +142,15 @@ test_omm_elements_CPPFLAGS = $(AM_CPPFLAGS) \
     -DORBITAL_SOURCE_TIMEOUT_SECONDS=5L \
     -DORBITAL_SOURCE_RESPONSE_TIMEOUT_SECONDS=1L
 test_omm_elements_LDADD = @PACKAGE_LIBS@
+if LINUX
+test_omm_elements_DEPENDENCIES = test-dns-resolver-shim.so
+test-dns-resolver-shim.so: test-dns-resolver-shim.c
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ $< -ldl
+CLEANFILES = test-dns-resolver-shim.so
+else
+test_omm_elements_DEPENDENCIES =
+CLEANFILES =
+endif
 
 test_orbital_source_gtk_SOURCES = $(gpredict_common_SOURCES) \
     test-orbital-source-gtk.c
@@ -156,11 +165,13 @@ if MINGW
 gpredict_LDFLAGS = -mwindows
 endif
 
+EXTRA_DIST = test-dns-resolver-shim.c
+
 if W32RES
 ## App icon + version info in the PE resources (Explorer/taskbar icon).
 gpredict_res = gpredict.res
 gpredict_LDADD += $(gpredict_res)
-CLEANFILES = $(gpredict_res)
+CLEANFILES += $(gpredict_res)
 $(gpredict_res): $(top_srcdir)/win32/gpredict.rc \
                  $(top_srcdir)/win32/resource.h \
                  $(top_srcdir)/win32/icons/gpredict-icon.ico

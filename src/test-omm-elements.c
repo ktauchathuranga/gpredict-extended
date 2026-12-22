@@ -1,7 +1,10 @@
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <errno.h>
 #include <math.h>
 #include <string.h>
+#include <unistd.h>
+#include <curl/curl.h>
 
 #include "omm-elements.h"
 #include "omm-import.h"
@@ -874,50 +877,54 @@ cancel_during_retry(gpointer user_data)
 static void
 test_mock_http_download(void)
 {
-    gchar *directory = g_dir_make_tmp("gpredict-http-test-XXXXXX", NULL);
-    gchar *server = g_build_filename(directory, "server.py", NULL);
-    gchar *port_file = g_build_filename(directory, "port", NULL);
-    gchar *error_count_file = g_build_filename(directory, "error-count", NULL);
+    gchar *directory;
+    gchar *server;
+    gchar *port_file;
+    gchar *error_count_file;
     gchar *script =
-        "import http.server, socketserver, sys, time\n"
+        "import http.server, socketserver, sys, time, urllib.parse\n"
         "attempts=0\n"
         "errors={'503':0,'500':0,'cancel':0,'timeout':0}\n"
         "class H(http.server.BaseHTTPRequestHandler):\n"
         " def do_GET(self):\n"
-        "  if self.path == '/redirect':\n"
+        "  path=urllib.parse.urlsplit(self.path).path\n"
+        "  if path == '/redirect':\n"
         "   self.send_response(302); self.send_header('Location','/data'); self.end_headers(); return\n"
-        "  if self.path == '/redirect-301':\n"
+        "  if path == '/redirect-301':\n"
         "   self.send_response(301); self.send_header('Location','/data'); self.end_headers(); return\n"
-        "  if self.path == '/data':\n"
+        "  if path == '/redirect-other-host':\n"
+        "   port=self.server.server_address[1]\n"
+        "   self.send_response(302); self.send_header('Location',f'http://localhost:{port}/data'); self.end_headers(); return\n"
+        "  if path == '/data':\n"
         "   body=b'[{' + b'\"NORAD_CAT_ID\":12345' + b'}]'; self.send_response(200); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body); return\n"
-        "  if self.path == '/server-error':\n"
+        "  if path == '/server-error':\n"
         "   errors['503']+=1; open(sys.argv[2],'w').write('503:'+str(errors['503']))\n"
         "   self.send_response(503); self.end_headers(); return\n"
-        "  if self.path == '/internal-error':\n"
+        "  if path == '/internal-error':\n"
         "   errors['500']+=1; open(sys.argv[2],'w').write('500:'+str(errors['500']))\n"
         "   self.send_response(500); self.end_headers(); return\n"
-        "  if self.path == '/cancel-retry':\n"
+        "  if path == '/cancel-retry':\n"
         "   errors['cancel']+=1; open(sys.argv[2],'w').write('cancel:'+str(errors['cancel']))\n"
         "   self.send_response(503); self.end_headers(); return\n"
-        "  if self.path == '/response-timeout':\n"
+        "  if path == '/response-timeout':\n"
         "   errors['timeout']+=1; open(sys.argv[2],'w').write('timeout:'+str(errors['timeout']))\n"
         "   time.sleep(2); return\n"
-        "  if self.path == '/html':\n"
+        "  if path == '/html':\n"
         "   body=b'<html>provider login page</html>'; self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body); return\n"
-        "  if self.path == '/retry':\n"
+        "  if path == '/retry':\n"
         "   global attempts\n"
         "   attempts += 1\n"
         "   if attempts < 3: self.send_response(503); self.end_headers(); return\n"
         "   body=b'[{\"NORAD_CAT_ID\":12345}]'; self.send_response(200); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body); return\n"
-        "  if self.path == '/missing':\n"
+        "  if path == '/missing':\n"
         "   self.send_response(404); self.end_headers(); return\n"
-        "  if self.path == '/bad-request':\n"
+        "  if path == '/bad-request':\n"
         "   self.send_response(400); self.end_headers(); return\n"
-        "  if self.path == '/empty':\n"
+        "  if path == '/empty':\n"
         "   self.send_response(200); self.end_headers(); return\n"
-        "  if self.path == '/slow':\n"
+        "  if path == '/slow':\n"
         "   time.sleep(2); body=b'[{}]'; self.send_response(200); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body); return\n"
-        "  if self.path == '/slow-drip':\n"
+        "  if path == '/slow-drip':\n"
         "   self.send_response(200); self.end_headers()\n"
         "   try:\n"
         "    for _ in range(20): self.wfile.write(b'x'); self.wfile.flush(); time.sleep(.4)\n"
@@ -933,7 +940,7 @@ test_mock_http_download(void)
         "s=socketserver.ThreadingTCPServer(('127.0.0.1',0),H)\n"
         "open(sys.argv[1],'w').write(str(s.server_address[1]))\n"
         "s.serve_forever()\n";
-    gchar *argv[] = {"python3", server, port_file, error_count_file, NULL};
+    gchar *argv[5];
     GSubprocess *process = NULL;
     GError *error = NULL;
     gchar *port_text = NULL;
@@ -942,8 +949,27 @@ test_mock_http_download(void)
     GCancellable *cancellable;
     guint attempts;
     gchar *url;
-    OrbitalSource *source = g_new0(OrbitalSource, 1);
+    OrbitalSource *source;
     OrbitalDownloadResult *download = NULL;
+
+    if (!g_test_subprocess())
+    {
+        g_test_trap_subprocess(NULL, 30 * G_USEC_PER_SEC,
+                               G_TEST_SUBPROCESS_DEFAULT);
+        g_test_trap_assert_passed();
+        return;
+    }
+
+    directory = g_dir_make_tmp("gpredict-http-test-XXXXXX", NULL);
+    server = g_build_filename(directory, "server.py", NULL);
+    port_file = g_build_filename(directory, "port", NULL);
+    error_count_file = g_build_filename(directory, "error-count", NULL);
+    source = g_new0(OrbitalSource, 1);
+    argv[0] = (gchar *) "python3";
+    argv[1] = server;
+    argv[2] = port_file;
+    argv[3] = error_count_file;
+    argv[4] = NULL;
 
     g_assert_true(g_file_set_contents(server, script, -1, &error));
     g_assert_no_error(error);
@@ -958,6 +984,14 @@ test_mock_http_download(void)
             break;
     }
     g_assert_nonnull(port_text);
+    {
+        gchar *proxy_url = g_strdup_printf("http://localhost:%s",
+                                           g_strstrip(port_text));
+        g_setenv("http_proxy", proxy_url, TRUE);
+        g_setenv("NO_PROXY", "127.0.0.1,localhost", TRUE);
+        g_setenv("no_proxy", "127.0.0.1,localhost", TRUE);
+        g_free(proxy_url);
+    }
     url = g_strdup_printf("http://127.0.0.1:%s/data.json",
                           g_strstrip(port_text));
     source->id = g_strdup("mock");
@@ -1072,6 +1106,16 @@ test_mock_http_download(void)
     g_assert_cmpuint(download->http_status, ==, 200);
     orbital_download_result_free(download);
 
+    {
+        g_free(source->url);
+        source->url = g_strdup("http://orbital-proxy-fixture.invalid/data");
+        g_assert_true(orbital_source_download_sync(source, NULL, &download,
+                                                   &error));
+        g_assert_no_error(error);
+        g_assert_cmpuint(download->http_status, ==, 200);
+        orbital_download_result_free(download);
+    }
+
     g_free(source->url);
     source->url = g_strdup_printf("http://127.0.0.1:%s/empty",
                                   g_strstrip(port_text));
@@ -1092,6 +1136,15 @@ test_mock_http_download(void)
     g_free(source->url);
     source->url = g_strdup_printf("http://127.0.0.1:%s/redirect-301",
                                   g_strstrip(port_text));
+    g_assert_true(orbital_source_download_sync(source, NULL, &download,
+                                               &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(download->http_status, ==, 200);
+    orbital_download_result_free(download);
+
+    g_free(source->url);
+    source->url = g_strdup_printf(
+        "http://127.0.0.1:%s/redirect-other-host", g_strstrip(port_text));
     g_assert_true(orbital_source_download_sync(source, NULL, &download,
                                                &error));
     g_assert_no_error(error);
@@ -1319,11 +1372,292 @@ test_dns_resolution_timeout_classification(void)
     orbital_source_set_resolver_test_hook(NULL, NULL);
     g_assert_error(error, g_quark_from_static_string("orbital-source"), 2);
     g_assert_nonnull(strstr(error->message, "DNS resolution timeout"));
-    g_assert_cmpuint(fixture.calls, ==, 3);
+    g_assert_cmpuint(fixture.calls, ==, 1);
     g_assert_null(download);
     g_clear_error(&error);
     orbital_source_free(source);
 }
+
+#ifdef __linux__
+typedef struct
+{
+    gint notification_fd;
+    GCancellable *cancellable;
+} ResolverCancelState;
+
+typedef struct
+{
+    GMainLoop *loop;
+    GSubprocess *process;
+    gboolean timed_out;
+    gchar *stdout_text;
+    gchar *stderr_text;
+    GError *error;
+} ResolverProbeWait;
+
+static gpointer
+resolver_cancel_when_started(gpointer user_data)
+{
+    ResolverCancelState *state = user_data;
+    gchar byte;
+
+    while (read(state->notification_fd, &byte, 1) < 0 && errno == EINTR)
+        ;
+    g_cancellable_cancel(state->cancellable);
+    return NULL;
+}
+
+static void
+resolver_probe_communicated(GObject *object, GAsyncResult *result,
+                            gpointer user_data)
+{
+    ResolverProbeWait *wait = user_data;
+
+    if (!g_subprocess_communicate_utf8_finish(G_SUBPROCESS(object), result,
+                                              &wait->stdout_text,
+                                              &wait->stderr_text,
+                                              &wait->error))
+    {
+        if (wait->error == NULL)
+            g_set_error_literal(&wait->error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                "DNS probe did not produce process output");
+    }
+    g_main_loop_quit(wait->loop);
+}
+
+static gboolean
+resolver_probe_timeout(gpointer user_data)
+{
+    ResolverProbeWait *wait = user_data;
+
+    wait->timed_out = TRUE;
+    g_subprocess_force_exit(wait->process);
+    return G_SOURCE_REMOVE;
+}
+
+static gint
+resolver_probe_child(const gchar *mode)
+{
+    OrbitalSource *source = g_new0(OrbitalSource, 1);
+    OrbitalDownloadResult *download = NULL;
+    GCancellable *cancellable = NULL;
+    ResolverCancelState cancel_state = {0};
+    GThread *cancel_thread = NULL;
+    GError *error = NULL;
+    gint pipe_fds[2] = {-1, -1};
+    gboolean cancelled = g_strcmp0(mode, "cancel") == 0;
+    gboolean proxy_probe = g_strcmp0(mode, "proxy-timeout") == 0;
+    gboolean result;
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    source->id = g_strdup("real-dns-probe");
+    source->name = g_strdup("Real resolver probe");
+    source->url = g_strdup(proxy_probe ?
+        "http://127.0.0.1:9/orbital-data" :
+        "http://gpredict-stalled-dns.test/orbital-data");
+    source->format = g_strdup("json");
+    if (cancelled)
+    {
+        if (pipe(pipe_fds) != 0)
+            return 2;
+        cancellable = g_cancellable_new();
+        cancel_state.notification_fd = pipe_fds[0];
+        cancel_state.cancellable = cancellable;
+        {
+            gchar *fd_text = g_strdup_printf("%d", pipe_fds[1]);
+            g_setenv("GPREDICT_DNS_TEST_NOTIFY_FD", fd_text, TRUE);
+            g_free(fd_text);
+        }
+        cancel_thread = g_thread_new("dns-cancel-barrier",
+                                     resolver_cancel_when_started,
+                                     &cancel_state);
+    }
+
+    result = orbital_source_download_sync(source, cancellable, &download,
+                                          &error);
+    if (cancel_thread != NULL)
+    {
+        g_thread_join(cancel_thread);
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+    }
+    if (result)
+    {
+        orbital_download_result_free(download);
+        g_clear_object(&cancellable);
+        orbital_source_free(source);
+        return 3;
+    }
+
+    g_print("%s\n", error != NULL ? error->message : "no downloader error");
+    if (cancelled)
+        result = error != NULL && strstr(error->message, "Download cancelled") != NULL;
+    else
+        result = error != NULL &&
+            strstr(error->message, "DNS resolution timeout") != NULL;
+    g_clear_error(&error);
+    g_clear_object(&cancellable);
+    orbital_source_free(source);
+    return result ? 0 : 4;
+}
+
+static void
+run_real_dns_probe(const gchar *mode, guint delay_ms,
+                   gchar **stdout_text, gchar **marker_text,
+                   gdouble *elapsed_seconds)
+{
+    gchar *executable = g_file_read_link("/proc/self/exe", NULL);
+    gchar *directory = g_path_get_dirname(executable);
+    gchar *shim = g_build_filename(directory, "test-dns-resolver-shim.so",
+                                   NULL);
+    gchar *marker_dir = g_dir_make_tmp("gpredict-real-dns-XXXXXX", NULL);
+    gchar *marker = g_build_filename(marker_dir, "resolver-calls", NULL);
+    gchar *delay = g_strdup_printf("%u", delay_ms);
+    const gchar *argv[] = {executable, "--resolver-probe", mode, NULL};
+    GSubprocessLauncher *launcher = g_subprocess_launcher_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
+    GSubprocess *process;
+    ResolverProbeWait wait = {0};
+    gint64 started;
+    guint timeout_id;
+
+    g_assert_true(g_file_test(shim, G_FILE_TEST_IS_REGULAR));
+    g_subprocess_launcher_setenv(launcher, "LD_PRELOAD", shim, TRUE);
+    g_subprocess_launcher_setenv(launcher, "GPREDICT_DNS_TEST_HOST",
+                                 "gpredict-stalled-dns.test", TRUE);
+    g_subprocess_launcher_setenv(launcher, "GPREDICT_DNS_TEST_DELAY_MS",
+                                 delay, TRUE);
+    g_subprocess_launcher_setenv(launcher, "GPREDICT_DNS_TEST_MARKER",
+                                 marker, TRUE);
+    g_subprocess_launcher_setenv(launcher, "http_proxy", "", TRUE);
+    g_subprocess_launcher_setenv(launcher, "https_proxy", "", TRUE);
+    g_subprocess_launcher_setenv(launcher, "all_proxy", "", TRUE);
+    g_subprocess_launcher_setenv(launcher, "ALL_PROXY", "", TRUE);
+    g_subprocess_launcher_setenv(launcher, "NO_PROXY", "*", TRUE);
+    g_subprocess_launcher_setenv(launcher, "no_proxy", "*", TRUE);
+    if (g_strcmp0(mode, "proxy-timeout") == 0)
+    {
+        g_subprocess_launcher_setenv(
+            launcher, "http_proxy",
+            "http://gpredict-stalled-dns.test:8888", TRUE);
+        g_subprocess_launcher_setenv(launcher, "NO_PROXY", "", TRUE);
+        g_subprocess_launcher_setenv(launcher, "no_proxy", "", TRUE);
+    }
+    process = g_subprocess_launcher_spawnv(launcher, argv, &wait.error);
+    g_assert_no_error(wait.error);
+    g_object_unref(launcher);
+
+    wait.process = process;
+    wait.loop = g_main_loop_new(NULL, FALSE);
+    started = g_get_monotonic_time();
+    g_subprocess_communicate_utf8_async(process, NULL, NULL,
+                                        resolver_probe_communicated, &wait);
+    timeout_id = g_timeout_add_seconds(12, resolver_probe_timeout, &wait);
+    g_main_loop_run(wait.loop);
+    if (!wait.timed_out)
+        g_source_remove(timeout_id);
+    *elapsed_seconds = (gdouble) (g_get_monotonic_time() - started) /
+        G_USEC_PER_SEC;
+
+    g_assert_false(wait.timed_out);
+    g_assert_no_error(wait.error);
+    g_assert_true(g_subprocess_get_successful(process));
+    *stdout_text = g_strdup(wait.stdout_text);
+    g_assert_true(g_file_get_contents(marker, marker_text, NULL, NULL));
+
+    g_clear_error(&wait.error);
+    g_free(wait.stdout_text);
+    g_free(wait.stderr_text);
+    g_main_loop_unref(wait.loop);
+    g_object_unref(process);
+    g_remove(marker);
+    g_rmdir(marker_dir);
+    g_free(marker);
+    g_free(marker_dir);
+    g_free(delay);
+    g_free(shim);
+    g_free(directory);
+    g_free(executable);
+}
+
+static void
+test_libcurl_stalled_dns_deadline_and_cancellation(void)
+{
+    const curl_version_info_data *curl_info;
+    gchar *timeout_output = NULL;
+    gchar *timeout_markers = NULL;
+    gchar *cancel_output = NULL;
+    gchar *cancel_markers = NULL;
+    gdouble timeout_elapsed = 0.0;
+    gdouble cancel_elapsed = 0.0;
+    guint timeout_calls;
+    guint cancel_calls;
+
+    g_assert_cmpint(curl_global_init(CURL_GLOBAL_DEFAULT), ==, CURLE_OK);
+    curl_info = curl_version_info(CURLVERSION_NOW);
+
+    if ((curl_info->features & CURL_VERSION_ASYNCHDNS) == 0 ||
+        curl_info->ares != NULL)
+    {
+        g_test_skip("LD_PRELOAD resolver fixture requires libcurl's threaded resolver");
+        return;
+    }
+
+    g_test_message("libcurl %s uses the threaded AsynchDNS resolver",
+                   curl_info->version);
+    run_real_dns_probe("timeout", 8000, &timeout_output,
+                       &timeout_markers, &timeout_elapsed);
+    g_assert_nonnull(strstr(timeout_output, "DNS resolution timeout"));
+    {
+        gchar **lines = g_strsplit(timeout_markers, "\n", -1);
+        timeout_calls = g_strv_length(lines) - 1;
+        g_strfreev(lines);
+    }
+    g_assert_cmpuint(timeout_calls, ==, 1);
+    g_assert_cmpfloat(timeout_elapsed, <, 2.0);
+    g_test_message("stalled DNS timed out in %.3fs after %u resolver call(s)",
+                   timeout_elapsed, timeout_calls);
+
+    {
+        gchar *proxy_output = NULL;
+        gchar *proxy_markers = NULL;
+        gdouble proxy_elapsed = 0.0;
+        guint proxy_calls;
+
+        run_real_dns_probe("proxy-timeout", 8000, &proxy_output,
+                           &proxy_markers, &proxy_elapsed);
+        g_assert_nonnull(strstr(proxy_output, "DNS resolution timeout"));
+        {
+            gchar **lines = g_strsplit(proxy_markers, "\n", -1);
+            proxy_calls = g_strv_length(lines) - 1;
+            g_strfreev(lines);
+        }
+        g_assert_cmpuint(proxy_calls, ==, 1);
+        g_assert_cmpfloat(proxy_elapsed, <, 2.0);
+        g_test_message("stalled proxy DNS timed out in %.3fs", proxy_elapsed);
+        g_free(proxy_output);
+        g_free(proxy_markers);
+    }
+
+    run_real_dns_probe("cancel", 8000, &cancel_output,
+                       &cancel_markers, &cancel_elapsed);
+    g_assert_nonnull(strstr(cancel_output, "Download cancelled"));
+    {
+        gchar **lines = g_strsplit(cancel_markers, "\n", -1);
+        cancel_calls = g_strv_length(lines) - 1;
+        g_strfreev(lines);
+    }
+    g_assert_cmpuint(cancel_calls, ==, 1);
+    g_assert_cmpfloat(cancel_elapsed, <, 2.0);
+    g_test_message("DNS cancellation returned in %.3fs", cancel_elapsed);
+
+    g_free(timeout_output);
+    g_free(timeout_markers);
+    g_free(cancel_output);
+    g_free(cancel_markers);
+}
+#endif
 
 typedef struct
 {
@@ -1874,6 +2208,7 @@ typedef enum
     SHUTDOWN_DURING_DOWNLOAD,
     SHUTDOWN_DURING_PARSE,
     SHUTDOWN_DURING_PERSIST,
+    SHUTDOWN_AFTER_PERSIST,
     SHUTDOWN_AUTOMATIC_UPDATE,
     SHUTDOWN_INDIVIDUAL_UPDATE,
     SHUTDOWN_CALLBACK_PENDING
@@ -1890,6 +2225,8 @@ typedef struct
     gboolean expect_done;
     guint done_count;
     guint shutdown_count;
+    guint repeated_shutdown_count;
+    guint rejected_count;
     guint progress_count;
     guint progress_at_shutdown;
     guint refresh_count;
@@ -1939,6 +2276,27 @@ shutdown_test_completed(gpointer user_data)
     state->shutdown_count++;
     if (!state->expect_done || state->done_count > 0)
         g_main_loop_quit(state->loop);
+}
+
+static void
+shutdown_test_repeated_completed(gpointer user_data)
+{
+    ShutdownTestState *state = user_data;
+
+    state->repeated_shutdown_count++;
+}
+
+static void
+shutdown_test_rejected(OrbitalUpdateSummary *summary, GPtrArray *issues,
+                       gpointer user_data)
+{
+    ShutdownTestState *state = user_data;
+
+    g_assert_cmpuint(summary->sources_failed, ==, 1);
+    g_assert_cmpuint(issues->len, ==, 1);
+    g_assert_nonnull(strstr(g_ptr_array_index(issues, 0),
+                            "application is shutting down"));
+    state->rejected_count++;
 }
 
 static void
@@ -2052,22 +2410,28 @@ shutdown_test_run(ShutdownTestMode mode)
     active_shutdown_test = &state;
     orbital_source_scheduler_set_refresh_callback(shutdown_test_refresh);
     if (mode == SHUTDOWN_DURING_PARSE ||
-        mode == SHUTDOWN_DURING_PERSIST)
+        mode == SHUTDOWN_DURING_PERSIST ||
+        mode == SHUTDOWN_AFTER_PERSIST)
     {
         state.phase = mode == SHUTDOWN_DURING_PARSE ?
-            OMM_IMPORT_TEST_BEFORE_PARSE : OMM_IMPORT_TEST_BEFORE_PERSIST;
+            OMM_IMPORT_TEST_BEFORE_PARSE :
+            mode == SHUTDOWN_AFTER_PERSIST ? OMM_IMPORT_TEST_AFTER_PERSIST :
+            OMM_IMPORT_TEST_BEFORE_PERSIST;
         omm_import_set_test_hook(shutdown_import_test_hook, &state);
     }
 
+    fake_scheduled_callback = NULL;
+    fake_timer_add_count = 0;
+    fake_timer_remove_count = 0;
+    orbital_source_scheduler_set_timer_functions(fake_timer_add,
+                                                 fake_timer_remove);
+    g_assert_true(orbital_sources_save_auto_interval(300, TRUE, &error));
+    g_assert_no_error(error);
+    orbital_source_scheduler_start();
+    g_assert_nonnull(fake_scheduled_callback);
+
     if (mode == SHUTDOWN_AUTOMATIC_UPDATE)
     {
-        fake_scheduled_callback = NULL;
-        orbital_source_scheduler_set_timer_functions(fake_timer_add,
-                                                     fake_timer_remove);
-        g_assert_true(orbital_sources_save_auto_interval(300, TRUE, &error));
-        g_assert_no_error(error);
-        orbital_source_scheduler_start();
-        g_assert_nonnull(fake_scheduled_callback);
         fake_scheduled_callback(NULL);
     }
     else if (mode == SHUTDOWN_INDIVIDUAL_UPDATE)
@@ -2082,7 +2446,8 @@ shutdown_test_run(ShutdownTestMode mode)
             shutdown_test_done, &state);
 
     if (mode == SHUTDOWN_DURING_PARSE ||
-        mode == SHUTDOWN_DURING_PERSIST)
+        mode == SHUTDOWN_DURING_PERSIST ||
+        mode == SHUTDOWN_AFTER_PERSIST)
     {
         wait_for_barrier_request(provider);
         barrier_provider_release(provider);
@@ -2107,8 +2472,20 @@ shutdown_test_run(ShutdownTestMode mode)
 
     orbital_source_scheduler_shutdown(shutdown_test_completed, &state);
     state.progress_at_shutdown = state.progress_count;
+    orbital_source_scheduler_shutdown(shutdown_test_repeated_completed,
+                                      &state);
+    orbital_source_scheduler_update_now_async(
+        NULL, NULL, shutdown_test_rejected, &state);
+    orbital_source_scheduler_update_source_async(
+        "shutdown-barrier", NULL, NULL, shutdown_test_rejected, &state);
+    g_assert_cmpuint(state.rejected_count, ==, 2);
+    orbital_source_scheduler_start();
+    g_assert_cmpuint(fake_timer_add_count, ==, 1);
+    g_assert_cmpuint(fake_timer_remove_count, ==, 1);
+    fake_scheduled_callback(NULL);
     if (mode == SHUTDOWN_DURING_PARSE ||
-        mode == SHUTDOWN_DURING_PERSIST)
+        mode == SHUTDOWN_DURING_PERSIST ||
+        mode == SHUTDOWN_AFTER_PERSIST)
         shutdown_test_release_phase(&state);
     else if (mode != SHUTDOWN_CALLBACK_PENDING)
         barrier_provider_release(provider);
@@ -2119,12 +2496,15 @@ shutdown_test_run(ShutdownTestMode mode)
 
     g_assert_cmpuint(state.done_count, ==, state.expect_done ? 1 : 0);
     g_assert_cmpuint(state.shutdown_count, ==, 1);
+    g_assert_cmpuint(state.repeated_shutdown_count, ==, 0);
     g_assert_cmpuint(state.progress_count, ==, state.progress_at_shutdown);
     g_assert_cmpuint(state.refresh_count, ==, 0);
     g_assert_true(orbital_source_scheduler_is_shutting_down());
-    if (mode == SHUTDOWN_CALLBACK_PENDING)
+    if (mode == SHUTDOWN_CALLBACK_PENDING ||
+        mode == SHUTDOWN_AFTER_PERSIST)
     {
-        g_assert_false(state.summary.cancelled);
+        g_assert_cmpint(state.summary.cancelled, ==,
+                        mode == SHUTDOWN_AFTER_PERSIST);
         shutdown_test_assert_satellite(satellite_path, 15.7);
     }
     else if (mode == SHUTDOWN_AUTOMATIC_UPDATE)
@@ -2134,10 +2514,10 @@ shutdown_test_run(ShutdownTestMode mode)
         g_assert_true(state.summary.cancelled);
         shutdown_test_assert_satellite(satellite_path, 13.8);
     }
-    if (mode == SHUTDOWN_AUTOMATIC_UPDATE)
-        orbital_source_scheduler_set_timer_functions(NULL, NULL);
+    orbital_source_scheduler_set_timer_functions(NULL, NULL);
     if (mode == SHUTDOWN_DURING_PARSE ||
-        mode == SHUTDOWN_DURING_PERSIST)
+        mode == SHUTDOWN_DURING_PERSIST ||
+        mode == SHUTDOWN_AFTER_PERSIST)
         omm_import_set_test_hook(NULL, NULL);
 
     active_shutdown_test = NULL;
@@ -2178,6 +2558,11 @@ static void test_shutdown_during_parse(void)
 static void test_shutdown_during_persist(void)
 {
     test_shutdown_subprocess(SHUTDOWN_DURING_PERSIST);
+}
+
+static void test_shutdown_after_persist(void)
+{
+    test_shutdown_subprocess(SHUTDOWN_AFTER_PERSIST);
 }
 
 static void test_shutdown_automatic_update(void)
@@ -2748,7 +3133,7 @@ test_update_all_connection_timeout_isolation(void)
     g_assert_nonnull(state.issue);
     g_assert_nonnull(strstr(state.issue, "TCP connection timeout"));
     g_assert_nonnull(strstr(state.issue, "DNS resolution timeout"));
-    g_assert_cmpuint(resolver_fixture.calls, ==, 3);
+    g_assert_cmpuint(resolver_fixture.calls, ==, 1);
 
     satellite = g_key_file_new();
     g_assert_true(g_key_file_load_from_file(satellite, satfile,
@@ -3041,8 +3426,12 @@ test_scheduler_timer_lifecycle_and_exclusion(void)
 int
 main(int argc, char **argv)
 {
-    gchar *test_config = g_dir_make_tmp("gpredict-test-config-XXXXXX", NULL);
+    gchar *test_config;
 
+    if (argc == 3 && g_strcmp0(argv[1], "--resolver-probe") == 0)
+        return resolver_probe_child(argv[2]);
+
+    test_config = g_dir_make_tmp("gpredict-test-config-XXXXXX", NULL);
     g_test_init(&argc, &argv, NULL);
     g_assert_nonnull(test_config);
     g_setenv("XDG_CONFIG_HOME", test_config, TRUE);
@@ -3080,6 +3469,10 @@ main(int argc, char **argv)
                     test_tls_handshake_timeout_classification);
     g_test_add_func("/orbital/downloader/dns-resolution-timeout",
                     test_dns_resolution_timeout_classification);
+#ifdef __linux__
+    g_test_add_func("/orbital/downloader/libcurl-stalled-dns-and-cancel",
+                    test_libcurl_stalled_dns_deadline_and_cancellation);
+#endif
     g_test_add_func("/orbital/update-all/tle-omm-two-provider",
                     test_two_provider_update_all_pipeline);
     g_test_add_func("/orbital/update-all/reverse-epoch-priority-tie",
@@ -3100,6 +3493,8 @@ main(int argc, char **argv)
                     test_shutdown_during_parse);
     g_test_add_func("/orbital/scheduler/shutdown-during-persistence",
                     test_shutdown_during_persist);
+    g_test_add_func("/orbital/scheduler/shutdown-after-persistence-commit",
+                    test_shutdown_after_persist);
     g_test_add_func("/orbital/scheduler/shutdown-automatic-update",
                     test_shutdown_automatic_update);
     g_test_add_func("/orbital/scheduler/shutdown-individual-update",
