@@ -41,3 +41,13 @@ stamp-h1
 GTAGS
 GRTAGS
 GPATH
+
+# Generated orbital updater test artifacts
+/src/test-omm-elements
+/src/test-orbital-source-gtk
+/src/test-dns-resolver-shim.so
+/src/test-omm-elements.log
+/src/test-omm-elements.trs
+/src/test-orbital-source-gtk.log
+/src/test-orbital-source-gtk.trs
+/src/test-suite.log
