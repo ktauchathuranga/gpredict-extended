@@ -1,0 +1,79 @@
+TAP version 14
+# random seed: R02S026e9d6b8715691ecd7de0b9a573ac1d
+1..34
+# Start of omm tests
+# Start of csv tests
+ok 1 /omm/csv/dynamic-columns-large-id
+ok 2 /omm/csv/defaults-invalid-record
+ok 3 /omm/csv/malformed-quoting
+ok 4 /omm/csv/catalogue-id-range
+# End of csv tests
+# Start of storage tests
+ok 5 /omm/storage/key-file-roundtrip-adapter
+# End of storage tests
+# Start of import tests
+ok 6 /omm/import/add-update-metadata
+ok 7 /omm/import/epoch-priority-invalid-matrix
+ok 8 /omm/import/legacy-tle-metadata
+# End of import tests
+# Start of propagation tests
+ok 9 /omm/propagation/sgp4-sdp4-equivalence
+# End of propagation tests
+# Start of formats tests
+ok 10 /omm/formats/json-xml-kvn
+NXJSON PARSE ERROR (246): unexpected end of text at 
+# Parser returned no records for malformed format 4
+ok 11 /omm/formats/malformed-responses
+# End of formats tests
+# Start of large tests
+ok 12 /omm/large/json-10000
+# 20,000 persisted source records processed in 0.669 seconds
+ok 13 /omm/large/multi-source-persist-10000
+# slow test /omm/large/multi-source-persist-10000 executed in 0.70 secs
+# End of large tests
+# End of omm tests
+# Start of orbital tests
+# Start of source tests
+ok 14 /orbital/source/builtins
+ok 15 /orbital/source/config
+# End of source tests
+# Start of downloader tests
+ok 16 /orbital/downloader/mock-http
+# slow test /orbital/downloader/mock-http executed in 10.93 secs
+ok 17 /orbital/downloader/tcp-connection-timeout
+# slow test /orbital/downloader/tcp-connection-timeout executed in 3.34 secs
+ok 18 /orbital/downloader/tls-handshake-timeout
+# slow test /orbital/downloader/tls-handshake-timeout executed in 3.34 secs
+ok 19 /orbital/downloader/dns-resolution-timeout
+# libcurl 8.21.0 uses the threaded AsynchDNS resolver
+# stalled DNS timed out in 1.019s after 1 resolver call(s)
+# stalled proxy DNS timed out in 1.025s
+# DNS cancellation returned in 0.017s
+ok 20 /orbital/downloader/libcurl-stalled-dns-and-cancel
+# slow test /orbital/downloader/libcurl-stalled-dns-and-cancel executed in 2.07 secs
+# End of downloader tests
+# Start of update-all tests
+ok 21 /orbital/update-all/tle-omm-two-provider
+ok 22 /orbital/update-all/reverse-epoch-priority-tie
+NXJSON PARSE ERROR (323): unexpected chars at not valid JSON
+# Update All issue: Malformed JSON provider: Malformed JSON
+ok 23 /orbital/update-all/provider-failure-preserves-data
+ok 24 /orbital/update-all/connection-timeout-isolation
+# slow test /orbital/update-all/connection-timeout-isolation executed in 3.37 secs
+ok 25 /orbital/update-all/cancel-during-processing
+# End of update-all tests
+# Start of scheduler tests
+# Update All issue: An orbital update is already running
+ok 26 /orbital/scheduler/timer-lifecycle
+# slow test /orbital/scheduler/timer-lifecycle executed in 0.62 secs
+ok 27 /orbital/scheduler/concurrent-operation-exclusion
+ok 28 /orbital/scheduler/shutdown-during-download
+ok 29 /orbital/scheduler/shutdown-during-parse
+ok 30 /orbital/scheduler/shutdown-during-persistence
+ok 31 /orbital/scheduler/shutdown-after-persistence-commit
+ok 32 /orbital/scheduler/shutdown-automatic-update
+ok 33 /orbital/scheduler/shutdown-individual-update
+ok 34 /orbital/scheduler/shutdown-pending-completion
+# End of scheduler tests
+# End of orbital tests
+PASS test-omm-elements (exit status: 0)

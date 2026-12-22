@@ -1,0 +1,33 @@
+2026/12/22 14:09:54|2|sat_cfg_load: Error reading config file (No such file or directory)
+2026/12/22 14:09:54|2|sat_cfg_load: Using built-in defaults
+TAP version 14
+# random seed: R02Sc4cfb6394a1de9a9dd73d4246a4f3a98
+# GLib-GIO-DEBUG: _g_io_module_get_default: Found default implementation gvfs (GDaemonVfs) for ‘gio-vfs’
+# GLib-GIO-DEBUG: _g_io_module_get_default: Found default implementation dconf (DConfSettingsBackend) for ‘gsettings-backend’
+# GLib-DEBUG: unsetenv() is not thread-safe and should not be used after threads are created
+1..3
+# Start of gtk tests
+# Start of orbital-source-manager tests
+ok 1 /gtk/orbital-source-manager/signals
+# slow test /gtk/orbital-source-manager/signals executed in 1.87 secs
+# End of orbital-source-manager tests
+# Start of application tests
+ok 2 /gtk/application/satellite-reload-propagation
+2026/12/22 14:09:56|1|gtk_sat_module_new: Module /tmp/gpredict-gtk-config-XQVI03/Gpredict/modules/Amateur.mod is not valid.
+2026/12/22 14:09:56|1|mod_mgr_create: Failed to restore Amateur
+2026/12/22 14:09:56|4|gtk_sat_module_read_cfg_data: Reading configuration from /tmp/gpredict-gtk-config-XQVI03/Gpredict/modules/AcceptanceRefresh.mod
+2026/12/22 14:09:56|1|qth_data_read: Could not load data from /tmp/gpredict-gtk-config-XQVI03/Gpredict/sample.qth (No such file or directory)
+2026/12/22 14:09:56|1|qth_data_read: Could not load data from /tmp/gpredict-gtk-config-XQVI03/Gpredict/sample.qth (No such file or directory)
+2026/12/22 14:09:56|1|gtk_sat_module_read_cfg_data: Can not load default QTH file sample.qth; using built-in defaults
+2026/12/22 14:09:56|4|gtk_sat_module_read_cfg_data: GRID(10): 0;0;1;0;1;3;0;1;1;2
+2026/12/22 14:09:56|4|gtk_sat_module_load_sats: Read data for #88895
+2026/12/22 14:09:56|3|gtk_sat_module_load_sats: Read 1 out of 1 satellites
+2026/12/22 14:09:56|4|create_module_layout: Layout has 1 columns and 2 rows.
+2026/12/22 14:09:56|3|mod_mgr_add_module: Added AcceptanceRefresh to module manager (NOT DOCKED).
+2026/12/22 14:09:56|3|gtk_sat_module_reload_sats: Reloading satellites for module AcceptanceRefresh
+2026/12/22 14:09:56|4|gtk_sat_module_load_sats: Read data for #88895
+2026/12/22 14:09:56|3|gtk_sat_module_load_sats: Read 1 out of 1 satellites
+ok 3 /gtk/application/production-module-manager-refresh
+# End of application tests
+# End of gtk tests
+PASS test-orbital-source-gtk (exit status: 0)

@@ -1,0 +1,25 @@
+=======================================================
+   gpredict 2.7.38-a4b0d1d-dirty: src/test-suite.log
+=======================================================
+
+# TOTAL: 2
+# PASS:  2
+# SKIP:  0
+# XFAIL: 0
+# FAIL:  0
+# XPASS: 0
+# ERROR: 0
+
+System information (uname -a): Linux 7.3.8-300.fc45.x86_64 #1 SMP PREEMPT_DYNAMIC Sun Dec 6 18:01:07 UTC 2026 x86_64
+Distribution information (/etc/os-release):
+NAME="Fedora Linux"
+VERSION="45 (Workstation Edition)"
+RELEASE_TYPE=stable
+ID=fedora
+VERSION_ID=45
+VERSION_CODENAME=""
+PRETTY_NAME="Fedora Linux 45 (Workstation Edition)"
+ANSI_COLOR="0;38;2;60;110;180"
+
+.. contents:: :depth: 2
+
